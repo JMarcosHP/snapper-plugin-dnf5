@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
 # snapper-plugin-dnf5
 
 Automatic Snapper pre/post snapshots for DNF5 transactions using the libdnf5 actions plugin.

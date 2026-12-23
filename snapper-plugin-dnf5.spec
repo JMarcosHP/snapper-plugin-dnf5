@@ -18,17 +18,18 @@ Requires:       bash
 Requires:       coreutils
 Requires:       gawk
 Requires:       grep
-Requires:       libdnf5-plugin-actions
+# 5.4 adds the /usr/share plugin directory and actions JSON/log support.
+Requires:       libdnf5-plugin-actions >= 5.4.0
 Requires:       procps-ng
 Requires:       python3
 Requires:       sed
 Requires:       snapper
 
 %description
-Automatic Snapper pre/post snapshots for DNF5 transactions using the
+Automatic Snapper snapshots before and after DNF5 transactions using the
 libdnf5 actions plugin. It summarizes transaction descriptions, marks
 critical package changes with important=yes, and checkpoints the RPM
-SQLite WAL before the post snapshot.
+SQLite WAL before the after snapshot.
 
 %prep
 %autosetup

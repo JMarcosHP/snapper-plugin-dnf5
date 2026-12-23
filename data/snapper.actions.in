@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 JMarcosHP
 # libdnf5 actions for automatic Snapper snapshots.
 # Installed as snapper.actions by snapper-plugin-dnf5.
 # host-only skips --installroot transactions; raise_error=0 keeps failures non-fatal.

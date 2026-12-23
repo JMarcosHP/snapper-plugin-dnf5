@@ -1,4 +1,6 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (c) 2026 JMarcosHP
 """Collect DNF5 transaction packages through JSON actions mode.
 
 Reads the plugin config for enabled/state_dir, queries trans_packages once,
