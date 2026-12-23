@@ -369,6 +369,12 @@ create_pre() {
     fi
 
     dir=$(state_dir "$pid")
+    if [[ -f "$dir/packages-out" ]] &&
+       awk '$1 == "E" && $2 == "snapper-plugin-dnf5" { found = 1 } END { exit !found }' "$dir/packages-out"; then
+        warn 'skipping snapshot because snapper-plugin-dnf5 is being removed'
+        rm -rf -- "$dir"
+        return 0
+    fi
     desc=$(describe_transaction "$pid" "$dir")
     printf '%s\n' "$desc" > "$dir/desc"
     important=no

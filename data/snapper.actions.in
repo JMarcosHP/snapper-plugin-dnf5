@@ -6,4 +6,4 @@
 
 pre_transaction:::enabled=host-only raise_error=0 mode=json:@COLLECTOR@ ${pid}
 pre_transaction:::enabled=host-only raise_error=0:@HOOK@ pre ${pid}
-post_transaction:::enabled=host-only raise_error=0:@HOOK@ post ${pid}
+post_transaction:::enabled=host-only raise_error=0:/usr/bin/sh -c if\ [\ -x\ @HOOK@\ ];\ then\ exec\ @HOOK@\ post\ ${pid};\ fi

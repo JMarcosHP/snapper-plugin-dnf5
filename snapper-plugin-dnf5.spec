@@ -1,5 +1,5 @@
 Name:           snapper-plugin-dnf5
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Snapper snapshots for DNF5 transactions
 
@@ -54,5 +54,9 @@ SQLite WAL before the after snapshot.
 %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d/snapper.actions
 
 %changelog
+* Wed Dec 23 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.1.1-1
+- Skip snapshots when the package itself is being removed
+- Guard the post hook when the helper is no longer present
+
 * Wed Dec 23 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.1.0-1
 - Initial release
