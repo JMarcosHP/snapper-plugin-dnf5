@@ -1,0 +1,1 @@
+# snapper-plugin-dnf5
