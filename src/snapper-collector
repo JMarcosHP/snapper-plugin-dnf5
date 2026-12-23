@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""Collect DNF5 transaction packages through JSON actions mode.
+
+Reads the plugin config for enabled/state_dir, queries trans_packages once,
+writes packages-in and packages-out for snapper-hook, and leaves config
+validation and logging to the Bash hook.
+"""
+
+import json
+import os
+import sys
+
+CONFIG_FILE = os.environ.get(
+    "SNAPPER_PLUGIN_CONFIG_FILE", "/etc/snapper-plugin-dnf5.conf"
+)
+
+
+def read_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+
+    section = ""
+    values = {}
+    for raw in lines:
+        line = raw.rstrip("\r").strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if section != "main":
+            continue
+        if "=" not in line:
+            return None
+        key, value = (part.strip() for part in line.split("=", 1))
+        key = key.lower()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+
+    enabled = values.get("enabled", "").lower()
+    if enabled in ("true", "yes", "1", "on"):
+        enabled = True
+    elif enabled in ("false", "no", "0", "off"):
+        enabled = False
+    else:
+        return None
+
+    state_dir = values.get("state_dir", "")
+    if not state_dir or not os.path.isabs(state_dir):
+        return None
+    return enabled, state_dir
+
+
+def send_request(request):
+    sys.stdout.write(json.dumps(request, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if not line:
+        raise RuntimeError("actions plugin closed JSON channel")
+    return json.loads(line)
+
+
+def log_message(level, message):
+    try:
+        send_request(
+            {
+                "op": "log",
+                "args": {
+                    "level": level,
+                    "message": "snapper-plugin-dnf5: " + message,
+                },
+            }
+        )
+    except Exception:
+        pass
+
+
+def collect(pid):
+    config = read_config()
+    if config is None:
+        return 0
+    enabled, state_dir = config
+    if not enabled:
+        return 0
+
+    try:
+        reply = send_request(
+            {
+                "op": "get",
+                "domain": "trans_packages",
+                "args": {"output": ["action", "name", "direction"]},
+            }
+        )
+    except Exception as exc:
+        log_message("CRITICAL", "trans_packages query failed: " + str(exc))
+        return 1
+
+    if reply.get("status") != "OK":
+        log_message(
+            "ERROR",
+            "trans_packages query failed: "
+            + str(reply.get("message", "unknown error")),
+        )
+        return 1
+
+    packages = reply.get("return", {}).get("trans_packages", [])
+    incoming = []
+    outgoing = []
+    for package in packages:
+        name = str(package.get("name", ""))
+        if not name:
+            continue
+        record = "%s %s\n" % (package.get("action", ""), name)
+        direction = package.get("direction", "")
+        if direction == "IN":
+            incoming.append(record)
+        elif direction == "OUT":
+            outgoing.append(record)
+
+    root = os.path.join(state_dir, pid)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
+    with open(os.path.join(root, "packages-in"), "w", encoding="utf-8") as handle:
+        handle.writelines(incoming)
+    with open(os.path.join(root, "packages-out"), "w", encoding="utf-8") as handle:
+        handle.writelines(outgoing)
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit():
+        log_message("CRITICAL", "usage: snapper-collector PID")
+        return 1
+    try:
+        return collect(sys.argv[1])
+    except Exception as exc:
+        log_message("CRITICAL", "collector failed: " + str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

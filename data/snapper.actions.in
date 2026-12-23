@@ -1,0 +1,7 @@
+# libdnf5 actions for automatic Snapper snapshots.
+# Installed as snapper.actions by snapper-plugin-dnf5.
+# host-only skips --installroot transactions; raise_error=0 keeps failures non-fatal.
+
+pre_transaction:::enabled=host-only raise_error=0 mode=json:@COLLECTOR@ ${pid}
+pre_transaction:::enabled=host-only raise_error=0:@HOOK@ pre ${pid}
+post_transaction:::enabled=host-only raise_error=0:@HOOK@ post ${pid}

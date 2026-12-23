@@ -1,0 +1,459 @@
+#!/usr/bin/bash
+#
+# snapper-hook - libdnf5 actions helper for automatic Snapper snapshots.
+#
+# Subcommands: pre PID | post PID.
+# The JSON collector writes packages-in/packages-out before pre.
+# pre creates a pre snapshot with a concise description; post checkpoints the
+# RPM WAL, creates the linked post snapshot and removes transaction state.
+# Config: /etc/snapper-plugin-dnf5.conf (SNAPPER_PLUGIN_CONFIG_FILE overrides).
+# State path is read from the config file; the RPM DB path is fixed.
+# Exit status: 0 on success or expected skip; non-zero logs a failed action.
+
+set -euo pipefail
+umask 077
+
+CONFIG_FILE="${SNAPPER_PLUGIN_CONFIG_FILE:-/etc/snapper-plugin-dnf5.conf}"
+RPMDB='/usr/lib/sysimage/rpm/rpmdb.sqlite'
+
+cfg_enabled=''
+cfg_snapper_config=''
+cfg_cleanup_algorithm=''
+cfg_wal_checkpoint=''
+cfg_state_dir=''
+cfg_important_packages=''
+
+declare -a IMPORTANT_PATTERNS=()
+
+log_message() {
+    local level=$1
+    shift
+    local message="snapper-plugin-dnf5: $*"
+    if [[ -t 1 ]]; then
+        printf '%s\n' "$message" >&2
+    else
+        printf 'log.%s=%s\n' "$level" "$message"
+    fi
+}
+
+warn() {
+    log_message WARNING "$@"
+}
+
+critical() {
+    log_message CRITICAL "$@"
+}
+
+die() {
+    critical "$*"
+    exit 1
+}
+
+trim() {
+    local value=$1
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    printf '%s' "$value"
+}
+
+load_config() {
+    if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
+        critical "cannot read $CONFIG_FILE; skipping"
+        return 1
+    fi
+
+    local section='' line key value array_line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%$'\r'}
+        line=$(trim "$line")
+        if [[ -z "$line" || "$line" == \#* || "$line" == \;* ]]; then
+            continue
+        fi
+        if [[ "$line" =~ ^\[([^]]+)\]$ ]]; then
+            section=$(trim "${BASH_REMATCH[1]}")
+            section=${section,,}
+            continue
+        fi
+        if [[ "$line" != *=* ]]; then
+            critical "malformed config line in $CONFIG_FILE: $line"
+            return 1
+        fi
+
+        key=$(trim "${line%%=*}")
+        value=$(trim "${line#*=}")
+        key=${key,,}
+        if [[ ${#value} -ge 2 ]]; then
+            if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]] ||
+               [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+                value=${value:1:${#value}-2}
+            fi
+        fi
+
+        case "$section:$key" in
+            main:enabled)
+                case "${value,,}" in
+                    true|yes|1|on) cfg_enabled=true ;;
+                    false|no|0|off) cfg_enabled=false ;;
+                    *)
+                        critical "invalid enabled value in $CONFIG_FILE: $value"
+                        return 1
+                        ;;
+                esac
+                ;;
+            main:snapper_config)
+                cfg_snapper_config=$value
+                ;;
+            main:cleanup_algorithm)
+                case "$value" in
+                    ''|number|timeline|empty-pre-post)
+                        cfg_cleanup_algorithm=$value
+                        ;;
+                    *)
+                        critical "invalid cleanup_algorithm in $CONFIG_FILE: $value"
+                        return 1
+                        ;;
+                esac
+                ;;
+            main:wal_checkpoint)
+                case "${value,,}" in
+                    true|yes|1|on) cfg_wal_checkpoint=true ;;
+                    false|no|0|off) cfg_wal_checkpoint=false ;;
+                    *)
+                        critical "invalid wal_checkpoint value in $CONFIG_FILE: $value"
+                        return 1
+                        ;;
+                esac
+                ;;
+            main:state_dir)
+                cfg_state_dir=$value
+                ;;
+            filters:important_packages)
+                if [[ "$value" == \[* && "$value" != *\] ]]; then
+                    while IFS= read -r array_line || [[ -n "$array_line" ]]; do
+                        array_line=${array_line%$'\r'}
+                        array_line=$(trim "$array_line")
+                        if [[ -z "$array_line" || "$array_line" == \#* || "$array_line" == \;* ]]; then
+                            continue
+                        fi
+                        value+=" $array_line"
+                        if [[ "$array_line" == *\] ]]; then
+                            break
+                        fi
+                    done
+                    if [[ "$value" != *\] ]]; then
+                        critical "unterminated important_packages array in $CONFIG_FILE"
+                        return 1
+                    fi
+                fi
+                value=${value#\[}
+                value=${value%\]}
+                value=${value//,/ }
+                value=${value//\"/}
+                value=${value//\'/}
+                cfg_important_packages=$(trim "$value")
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+
+    if [[ -z "$cfg_enabled" || -z "$cfg_snapper_config" ||
+          -z "$cfg_wal_checkpoint" || -z "$cfg_state_dir" ]]; then
+        critical "incomplete configuration in $CONFIG_FILE; skipping"
+        return 1
+    fi
+    if [[ "$cfg_state_dir" != /* ]]; then
+        critical "state_dir must be an absolute path in $CONFIG_FILE"
+        return 1
+    fi
+}
+
+if ! load_config; then
+    if [[ "${1:-}" == pre && "${2:-}" =~ ^[0-9]+$ && "${cfg_state_dir:-}" == /* ]]; then
+        rm -rf -- "${cfg_state_dir}/${2}"
+    fi
+    exit 0
+fi
+
+if [[ "$cfg_enabled" != true ]]; then
+    exit 0
+fi
+
+CONFIG=$cfg_snapper_config
+STATE_ROOT=$cfg_state_dir
+
+if [[ -n "$cfg_important_packages" ]]; then
+    read -r -a IMPORTANT_PATTERNS <<< "${cfg_important_packages//,/ }"
+fi
+
+validate_pid() {
+    [[ "$1" =~ ^[0-9]+$ ]] || die "invalid PID: $1"
+}
+
+valid_config_name() {
+    [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+snapper_config_available() {
+    valid_config_name "$1" && [[ -f "/etc/snapper/configs/$1" ]]
+}
+
+available_snapper_configs() {
+    local file names=()
+    for file in /etc/snapper/configs/*; do
+        [[ -f "$file" ]] || continue
+        names+=("${file##*/}")
+    done
+    if (( ${#names[@]} == 0 )); then
+        printf 'none'
+    else
+        printf '%s' "${names[*]}"
+    fi
+}
+
+state_dir() {
+    local pid=$1 dir
+    validate_pid "$pid"
+    dir="$STATE_ROOT/$pid"
+    if [[ ! -d "$STATE_ROOT" ]]; then
+        mkdir -p "$STATE_ROOT"
+        chmod 700 "$STATE_ROOT"
+    fi
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    printf '%s\n' "$dir"
+}
+
+is_gui_transaction() {
+    local pid=$1 cmd
+    cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
+    [[ "$cmd" == *dnf5daemon* || "$cmd" == *packagekitd* ]]
+}
+
+format_summary() {
+    local verb=$1 count=$2 first=$3 noun='packages'
+    if (( count == 1 )); then
+        noun='package'
+    fi
+    if [[ -n "$first" ]] && (( count == 1 )); then
+        printf 'dnf %s %s' "$verb" "$first"
+    elif [[ -n "$first" ]]; then
+        printf 'dnf %s %d %s (%s +%d)' "$verb" "$count" "$noun" "$first" "$((count - 1))"
+    else
+        printf 'dnf %s %d %s' "$verb" "$count" "$noun"
+    fi
+}
+
+describe_transaction() {
+    local pid=$1 dir=$2 gui=false
+    local in_total=0 c_i=0 c_u=0 c_d=0 c_r=0 out_total=0
+    local first_in='' first_out=''
+
+    if is_gui_transaction "$pid"; then
+        gui=true
+    fi
+    if [[ -f "$dir/packages-in" ]]; then
+        read -r in_total c_i c_u c_d c_r first_in < <(
+            awk '{
+                total++;
+                if ($1 == "I") i++;
+                else if ($1 == "U") u++;
+                else if ($1 == "D") d++;
+                else if ($1 == "R") r++;
+                if (NR == 1) first = $2;
+            } END {
+                printf "%d %d %d %d %d %s\n", total + 0, i + 0, u + 0, d + 0, r + 0, first;
+            }' "$dir/packages-in"
+        )
+    fi
+    if [[ -f "$dir/packages-out" ]]; then
+        read -r out_total first_out < <(
+            awk '{
+                total++;
+                if (NR == 1) first = $2;
+            } END {
+                printf "%d %s\n", total + 0, first;
+            }' "$dir/packages-out"
+        )
+    fi
+
+    if [[ "$gui" == true ]]; then
+        local install_count=$((c_i + c_d + c_r))
+        if (( c_u > 0 && c_u >= install_count )); then
+            printf 'GUI update\n'
+        elif (( install_count > 0 )); then
+            printf 'GUI install %s\n' "$first_in"
+        elif (( out_total > 0 )); then
+            printf 'GUI remove\n'
+        else
+            printf 'GUI transaction\n'
+        fi
+        return 0
+    fi
+
+    if (( in_total > 0 )); then
+        local verb='transaction'
+        if (( c_i > 0 && c_i >= c_u && c_i >= c_d && c_i >= c_r )); then
+            verb='install'
+        elif (( c_u > 0 && c_u >= c_d && c_u >= c_r )); then
+            verb='update'
+        elif (( c_d > 0 && c_d >= c_r )); then
+            verb='downgrade'
+        elif (( c_r > 0 )); then
+            verb='reinstall'
+        fi
+        format_summary "$verb" "$in_total" "$first_in"
+        printf '\n'
+    elif (( out_total > 0 )); then
+        format_summary remove "$out_total" "$first_out"
+        printf '\n'
+    else
+        printf 'dnf transaction\n'
+    fi
+}
+
+run_snapper_create() {
+    local kind=$1 desc=$2 important=$3 pre_number=${4:-}
+    local -a args=(snapper -c "$CONFIG" create)
+    if [[ -n "$cfg_cleanup_algorithm" ]]; then
+        args+=(-c "$cfg_cleanup_algorithm")
+    fi
+    args+=(-t "$kind")
+    if [[ -n "$pre_number" ]]; then
+        args+=(--pre-number "$pre_number")
+    else
+        args+=(-p)
+    fi
+    args+=(-u "important=$important" -d "$desc")
+    "${args[@]}"
+}
+
+is_important_transaction() {
+    local dir=$1 file action name pattern
+    if (( ${#IMPORTANT_PATTERNS[@]} == 0 )); then
+        return 1
+    fi
+    for file in "$dir/packages-in" "$dir/packages-out"; do
+        [[ -f "$file" ]] || continue
+        while read -r action name; do
+            [[ -n "$name" ]] || continue
+            for pattern in "${IMPORTANT_PATTERNS[@]}"; do
+                # shellcheck disable=SC2053
+                if [[ "$name" == $pattern ]]; then
+                    return 0
+                fi
+            done
+        done < "$file"
+    done
+    return 1
+}
+
+create_pre() {
+    [[ $# -eq 1 ]] || die 'usage: pre PID'
+    local pid=$1 dir desc important pre
+    validate_pid "$pid"
+    if ! command -v snapper >/dev/null 2>&1; then
+        critical 'snapper command not found; skipping snapshot'
+        rm -rf -- "$STATE_ROOT/$pid"
+        return 1
+    fi
+    if ! snapper_config_available "$CONFIG"; then
+        warn "snapper config '$CONFIG' not found (available: $(available_snapper_configs)); set snapper_config in $CONFIG_FILE"
+        rm -rf -- "$STATE_ROOT/$pid"
+        return 0
+    fi
+    if [[ ! -d /usr/lib/sysimage/libdnf5 ]]; then
+        critical '/usr/lib/sysimage/libdnf5 is missing; aborting snapshot'
+        rm -rf -- "$STATE_ROOT/$pid"
+        return 1
+    fi
+
+    dir=$(state_dir "$pid")
+    desc=$(describe_transaction "$pid" "$dir")
+    printf '%s\n' "$desc" > "$dir/desc"
+    important=no
+    if is_important_transaction "$dir"; then
+        important=yes
+    fi
+    printf '%s\n' "$important" > "$dir/important"
+    if ! pre=$(run_snapper_create pre "$desc" "$important"); then
+        critical "snapper pre snapshot failed (config: $CONFIG)"
+        rm -rf -- "$dir"
+        return 1
+    fi
+    if [[ ! "$pre" =~ ^[0-9]+$ ]]; then
+        critical "unexpected snapper pre snapshot number: $pre"
+        rm -rf -- "$dir"
+        return 1
+    fi
+    printf '%s\n' "$pre" > "$dir/pre"
+}
+
+checkpoint_rpmdb() {
+    [[ -f "$RPMDB" ]] || return 0
+    python3 - "$RPMDB" <<'PY'
+import sqlite3
+import sys
+import time
+
+db = sys.argv[1]
+for _ in range(10):
+    con = None
+    try:
+        con = sqlite3.connect(db, timeout=3)
+        con.execute("PRAGMA busy_timeout=3000")
+        busy, log_frames, checkpointed = con.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
+        if busy == 0 and (log_frames < 0 or checkpointed == log_frames):
+            sys.exit(0)
+    except sqlite3.Error:
+        pass
+    finally:
+        if con is not None:
+            con.close()
+    time.sleep(0.5)
+sys.exit(1)
+PY
+}
+
+create_post() {
+    [[ $# -eq 1 ]] || die 'usage: post PID'
+    local pid=$1 dir desc pre important
+    validate_pid "$pid"
+    dir="$STATE_ROOT/$pid"
+    if [[ ! -f "$dir/pre" || ! -f "$dir/desc" ]]; then
+        rm -rf -- "$dir"
+        return 0
+    fi
+    pre=$(<"$dir/pre")
+    desc=$(<"$dir/desc")
+    important=no
+    if [[ -f "$dir/important" ]]; then
+        important=$(<"$dir/important")
+    fi
+    if [[ "$cfg_wal_checkpoint" == true ]]; then
+        if ! checkpoint_rpmdb; then
+            warn 'RPM WAL checkpoint did not complete'
+        fi
+    fi
+    if ! run_snapper_create post "$desc" "$important" "$pre" >/dev/null; then
+        critical "snapper post snapshot failed (config: $CONFIG)"
+        rm -rf -- "$dir"
+        return 1
+    fi
+    rm -rf -- "$dir"
+}
+
+main() {
+    local command=''
+    if [[ $# -gt 0 ]]; then
+        command=$1
+        shift
+    fi
+    case "$command" in
+        pre) create_pre "$@" ;;
+        post) create_post "$@" ;;
+        *) die "unknown or missing subcommand: ${command:-<empty>}" ;;
+    esac
+}
+
+main "$@"
