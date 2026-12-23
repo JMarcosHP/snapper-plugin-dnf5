@@ -27,7 +27,7 @@ DNF5 runs the hooks around each transaction:
 
 Hooks use `enabled=host-only` so `--installroot` transactions are ignored, and `raise_error=0` so snapshot failures are logged without aborting DNF5. Messages use the DNF5 logger through `log.WARNING` and `log.CRITICAL`.
 
-CLI descriptions are summarized to keep snapshot lists readable. For example, 16 installed packages starting with `rsms-inter-fonts` produce `dnf install 16 packages (rsms-inter-fonts +15)`. Single-package transactions keep the package name, such as `dnf install htop`. GUI transactions use `GUI update`, `GUI install <package>` or `GUI remove`.
+CLI descriptions are summarized to keep snapshot lists readable. For example, 16 installed packages starting with `rsms-inter-fonts` produce `dnf install 16 packages (rsms-inter-fonts +15)`. Single-package transactions keep the package name, such as `dnf install htop`. GUI transactions use the same summary format with a `GUI` prefix: `GUI update 12 packages (first-package +11)`, `GUI install htop` or `GUI remove 2 packages (tree +1)`. Transactions run with `dnf5 offline _execute` add `offline` to the CLI prefix, for example `dnf offline install htop`.
 
 The config file is authoritative. If it is missing, unreadable or invalid, the plugin logs a critical message and skips the action. If Snapper has no active configuration, the plugin logs a warning with the available config names and skips without aborting DNF5. If `/usr/lib/sysimage/libdnf5` is missing, the pre action stops with a critical message and does not create snapshots.
 

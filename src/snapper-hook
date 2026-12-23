@@ -225,22 +225,24 @@ state_dir() {
 }
 
 is_gui_transaction() {
-    local pid=$1 cmd
-    cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
-    [[ "$cmd" == *dnf5daemon* || "$cmd" == *packagekitd* ]]
+    [[ "$1" == *dnf5daemon* || "$1" == *packagekitd* ]]
+}
+
+is_offline_transaction() {
+    [[ "$1" == *'offline _execute'* ]]
 }
 
 format_summary() {
-    local verb=$1 count=$2 first=$3 noun='packages'
+    local prefix=$1 verb=$2 count=$3 first=$4 noun='packages'
     if (( count == 1 )); then
         noun='package'
     fi
     if [[ -n "$first" ]] && (( count == 1 )); then
-        printf 'dnf %s %s' "$verb" "$first"
+        printf '%s %s %s' "$prefix" "$verb" "$first"
     elif [[ -n "$first" ]]; then
-        printf 'dnf %s %d %s (%s +%d)' "$verb" "$count" "$noun" "$first" "$((count - 1))"
+        printf '%s %s %d %s (%s +%d)' "$prefix" "$verb" "$count" "$noun" "$first" "$((count - 1))"
     else
-        printf 'dnf %s %d %s' "$verb" "$count" "$noun"
+        printf '%s %s %d %s' "$prefix" "$verb" "$count" "$noun"
     fi
 }
 
@@ -248,9 +250,13 @@ describe_transaction() {
     local pid=$1 dir=$2 gui=false
     local in_total=0 c_i=0 c_u=0 c_d=0 c_r=0 out_total=0
     local first_in='' first_out=''
+    local cmd summary_prefix='dnf'
 
-    if is_gui_transaction "$pid"; then
+    cmd=$(ps -o args= -p "$pid" 2>/dev/null || true)
+    if is_gui_transaction "$cmd"; then
         gui=true
+    elif is_offline_transaction "$cmd"; then
+        summary_prefix='dnf offline'
     fi
     if [[ -f "$dir/packages-in" ]]; then
         read -r in_total c_i c_u c_d c_r first_in < <(
@@ -280,14 +286,15 @@ describe_transaction() {
     if [[ "$gui" == true ]]; then
         local install_count=$((c_i + c_d + c_r))
         if (( c_u > 0 && c_u >= install_count )); then
-            printf 'GUI update\n'
+            format_summary GUI update "$in_total" "$first_in"
         elif (( install_count > 0 )); then
-            printf 'GUI install %s\n' "$first_in"
+            format_summary GUI install "$in_total" "$first_in"
         elif (( out_total > 0 )); then
-            printf 'GUI remove\n'
+            format_summary GUI remove "$out_total" "$first_out"
         else
-            printf 'GUI transaction\n'
+            printf 'GUI transaction'
         fi
+        printf '\n'
         return 0
     fi
 
@@ -302,13 +309,13 @@ describe_transaction() {
         elif (( c_r > 0 )); then
             verb='reinstall'
         fi
-        format_summary "$verb" "$in_total" "$first_in"
+        format_summary "$summary_prefix" "$verb" "$in_total" "$first_in"
         printf '\n'
     elif (( out_total > 0 )); then
-        format_summary remove "$out_total" "$first_out"
+        format_summary "$summary_prefix" remove "$out_total" "$first_out"
         printf '\n'
     else
-        printf 'dnf transaction\n'
+        printf '%s transaction\n' "$summary_prefix"
     fi
 }
 
