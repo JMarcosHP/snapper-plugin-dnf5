@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # snapper-plugin-dnf5
 
 Automatic Snapper pre/post snapshots for DNF5 transactions using the libdnf5 actions plugin.
@@ -87,4 +87,4 @@ Check that a pre/post pair exists with the expected description and that `import
 
 ## License
 
-GPL-3.0-only. See `LICENSE`.
+GPL-2.0-or-later. See `LICENSE`.

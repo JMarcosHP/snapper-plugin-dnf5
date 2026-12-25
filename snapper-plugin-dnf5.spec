@@ -3,7 +3,7 @@ Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Snapper snapshots for DNF5 transactions
 
-License:        GPL-3.0-only
+License:        GPL-2.0-or-later
 URL:            https://github.com/JMarcosHP/snapper-plugin-dnf5
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 
