@@ -1,5 +1,5 @@
 Name:           snapper-plugin-dnf5
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Snapper snapshots for DNF5 transactions
 
@@ -54,6 +54,9 @@ SQLite WAL before the after snapshot.
 %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d/snapper.actions
 
 %changelog
+* Fri Dec 25 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.1.4-1
+- Update GPLv2 license text to the current official wording
+
 * Fri Dec 25 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.1.3-1
 - Relicense to GPL-2.0-or-later
 
