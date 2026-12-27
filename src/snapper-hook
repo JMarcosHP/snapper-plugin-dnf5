@@ -4,12 +4,8 @@
 #
 # snapper-hook - libdnf5 actions helper for automatic Snapper snapshots.
 #
-# Subcommands: pre PID | post PID.
-# The JSON collector writes packages-in/packages-out before pre.
-# pre creates a pre snapshot with a concise description; post checkpoints the
-# RPM WAL, creates the linked post snapshot and removes transaction state.
-# Config: /etc/snapper-plugin-dnf5.conf (SNAPPER_PLUGIN_CONFIG_FILE overrides).
-# State path is read from the config file; the RPM DB path is fixed.
+# Usage: snapper-hook pre PID | post PID.
+# Expects packages-in and packages-out written by the JSON collector before pre.
 # Exit status: 0 on success or expected skip; non-zero logs a failed action.
 
 set -euo pipefail
