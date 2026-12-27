@@ -1,4 +1,4 @@
-#!/usr/bin/bash
+#!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 JMarcosHP
 #
@@ -390,8 +390,8 @@ create_pre() {
     dir=$(state_dir "$pid")
     # Removing this plugin would leave the post hook missing, so do not snapshot it.
     if [[ -f "$dir/packages-out" ]] &&
-       awk '$1 == "E" && ($2 == "snapper-plugin-dnf5" || $2 == "snapper-dnf5-plugin") { found = 1 } END { exit !found }' "$dir/packages-out"; then
-        warn 'skipping snapshot because snapper-dnf5-plugin is being removed'
+       awk '$1 == "E" && ($2 == "snapper-plugin-dnf5" || $2 == "snapper-dnf5-action") { found = 1 } END { exit !found }' "$dir/packages-out"; then
+        warn 'skipping snapshot because the snapper DNF5 package is being removed'
         rm -rf -- "$dir"
         return 0
     fi
