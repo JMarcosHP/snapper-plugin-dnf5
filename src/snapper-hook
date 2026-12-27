@@ -23,6 +23,7 @@ cfg_important_packages=''
 
 declare -a IMPORTANT_PATTERNS=()
 
+# libdnf5 actions mode reads JSON log lines; interactive runs print to stderr.
 log_message() {
     local level=$1
     shift
@@ -54,6 +55,7 @@ trim() {
     printf '%s' "$value"
 }
 
+# Parse the INI subset used by the plugin; any malformed or missing value aborts.
 load_config() {
     if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
         critical "cannot read $CONFIG_FILE; skipping"
@@ -126,7 +128,8 @@ load_config() {
                 cfg_state_dir=$value
                 ;;
             filters:important_packages)
-                if [[ "$value" == \[* && "$value" != *\] ]]; then
+                # important_packages accepts a bracketed list spanning multiple lines.
+                if [[ "$value" == "["* && "$value" != *"]" ]]; then
                     while IFS= read -r array_line || [[ -n "$array_line" ]]; do
                         array_line=${array_line%$'\r'}
                         array_line=$(trim "$array_line")
@@ -134,17 +137,17 @@ load_config() {
                             continue
                         fi
                         value+=" $array_line"
-                        if [[ "$array_line" == *\] ]]; then
+                        if [[ "$array_line" == *"]" ]]; then
                             break
                         fi
                     done
-                    if [[ "$value" != *\] ]]; then
+                    if [[ "$value" != *"]" ]]; then
                         critical "unterminated important_packages array in $CONFIG_FILE"
                         return 1
                     fi
                 fi
-                value=${value#\[}
-                value=${value%\]}
+                value=${value#"["}
+                value=${value%"]"}
                 value=${value//,/ }
                 value=${value//\"/}
                 value=${value//\'/}
@@ -164,9 +167,10 @@ load_config() {
     fi
 }
 
+# A broken config disables the plugin; clean up any pre state for this PID.
 if ! load_config; then
     if [[ "${1:-}" == pre && "${2:-}" =~ ^[0-9]+$ && "${cfg_state_dir:-}" == /* ]]; then
-        rm -rf -- "${cfg_state_dir}/${2}"
+        rm -rf -- "${cfg_state_dir:?}/${2}"
     fi
     exit 0
 fi
@@ -186,6 +190,7 @@ validate_pid() {
     [[ "$1" =~ ^[0-9]+$ ]] || die "invalid PID: $1"
 }
 
+# Keep config names away from path traversal and shell metacharacters.
 valid_config_name() {
     [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
 }
@@ -194,6 +199,7 @@ snapper_config_available() {
     valid_config_name "$1" && [[ -f "/etc/snapper/configs/$1" ]]
 }
 
+# List configs for the warning when snapper_config does not exist.
 available_snapper_configs() {
     local file names=()
     for file in /etc/snapper/configs/*; do
@@ -207,6 +213,7 @@ available_snapper_configs() {
     fi
 }
 
+# Per-PID 0700 directory holds data shared between the pre and post hooks.
 state_dir() {
     local pid=$1 dir
     validate_pid "$pid"
@@ -220,14 +227,17 @@ state_dir() {
     printf '%s\n' "$dir"
 }
 
+# PackageKit and dnf5daemon run transactions with different process names.
 is_gui_transaction() {
     [[ "$1" == *dnf5daemon* || "$1" == *packagekitd* ]]
 }
 
+# Offline transactions are replayed by "dnf5 offline _execute" after reboot.
 is_offline_transaction() {
     [[ "$1" == *'offline _execute'* ]]
 }
 
+# Build descriptions such as "dnf update 2 packages (kernel +1)".
 format_summary() {
     local prefix=$1 verb=$2 count=$3 first=$4 noun='packages'
     if (( count == 1 )); then
@@ -242,6 +252,7 @@ format_summary() {
     fi
 }
 
+# Infer verb and counts from collector files and the transaction process.
 describe_transaction() {
     local pid=$1 dir=$2 gui=false
     local in_total=0 c_i=0 c_u=0 c_d=0 c_r=0 out_total=0
@@ -279,6 +290,7 @@ describe_transaction() {
         )
     fi
 
+    # GUI has no command line verb, so derive it from package action counts.
     if [[ "$gui" == true ]]; then
         local install_count=$((c_i + c_d + c_r))
         if (( c_u > 0 && c_u >= install_count )); then
@@ -294,6 +306,7 @@ describe_transaction() {
         return 0
     fi
 
+    # Pick the dominant action so mixed transactions stay readable.
     if (( in_total > 0 )); then
         local verb='transaction'
         if (( c_i > 0 && c_i >= c_u && c_i >= c_d && c_i >= c_r )); then
@@ -315,6 +328,7 @@ describe_transaction() {
     fi
 }
 
+# Thin wrapper around snapper create; post links its snapshot to the pre number.
 run_snapper_create() {
     local kind=$1 desc=$2 important=$3 pre_number=${4:-}
     local -a args=(snapper -c "$CONFIG" create)
@@ -331,14 +345,15 @@ run_snapper_create() {
     "${args[@]}"
 }
 
+# Mark the snapshot important when any incoming or outgoing package matches.
 is_important_transaction() {
-    local dir=$1 file action name pattern
+    local dir=$1 file name pattern
     if (( ${#IMPORTANT_PATTERNS[@]} == 0 )); then
         return 1
     fi
     for file in "$dir/packages-in" "$dir/packages-out"; do
         [[ -f "$file" ]] || continue
-        while read -r action name; do
+        while read -r _ name; do
             [[ -n "$name" ]] || continue
             for pattern in "${IMPORTANT_PATTERNS[@]}"; do
                 # shellcheck disable=SC2053
@@ -351,30 +366,32 @@ is_important_transaction() {
     return 1
 }
 
+# Create the pre snapshot and persist its number for the post hook.
 create_pre() {
     [[ $# -eq 1 ]] || die 'usage: pre PID'
     local pid=$1 dir desc important pre
     validate_pid "$pid"
     if ! command -v snapper >/dev/null 2>&1; then
         critical 'snapper command not found; skipping snapshot'
-        rm -rf -- "$STATE_ROOT/$pid"
+        rm -rf -- "${STATE_ROOT:?}/$pid"
         return 1
     fi
     if ! snapper_config_available "$CONFIG"; then
         warn "snapper config '$CONFIG' not found (available: $(available_snapper_configs)); set snapper_config in $CONFIG_FILE"
-        rm -rf -- "$STATE_ROOT/$pid"
+        rm -rf -- "${STATE_ROOT:?}/$pid"
         return 0
     fi
     if [[ ! -d /usr/lib/sysimage/libdnf5 ]]; then
         critical '/usr/lib/sysimage/libdnf5 is missing; aborting snapshot'
-        rm -rf -- "$STATE_ROOT/$pid"
+        rm -rf -- "${STATE_ROOT:?}/$pid"
         return 1
     fi
 
     dir=$(state_dir "$pid")
+    # Removing this plugin would leave the post hook missing, so do not snapshot it.
     if [[ -f "$dir/packages-out" ]] &&
-       awk '$1 == "E" && $2 == "snapper-plugin-dnf5" { found = 1 } END { exit !found }' "$dir/packages-out"; then
-        warn 'skipping snapshot because snapper-plugin-dnf5 is being removed'
+       awk '$1 == "E" && ($2 == "snapper-plugin-dnf5" || $2 == "snapper-dnf5-plugin") { found = 1 } END { exit !found }' "$dir/packages-out"; then
+        warn 'skipping snapshot because snapper-dnf5-plugin is being removed'
         rm -rf -- "$dir"
         return 0
     fi
@@ -398,6 +415,7 @@ create_pre() {
     printf '%s\n' "$pre" > "$dir/pre"
 }
 
+# The RPM database may be locked briefly; retry before giving up.
 checkpoint_rpmdb() {
     [[ -f "$RPMDB" ]] || return 0
     python3 - "$RPMDB" <<'PY'
@@ -426,6 +444,7 @@ sys.exit(1)
 PY
 }
 
+# Create the linked post snapshot; skip it when pre never created state.
 create_post() {
     [[ $# -eq 1 ]] || die 'usage: post PID'
     local pid=$1 dir desc pre important
@@ -441,6 +460,7 @@ create_post() {
     if [[ -f "$dir/important" ]]; then
         important=$(<"$dir/important")
     fi
+    # Checkpoint before taking the snapshot so rollback sees current RPM state.
     if [[ "$cfg_wal_checkpoint" == true ]]; then
         if ! checkpoint_rpmdb; then
             warn 'RPM WAL checkpoint did not complete'
@@ -454,6 +474,7 @@ create_post() {
     rm -rf -- "$dir"
 }
 
+# Dispatch the actions subcommand: pre PID or post PID.
 main() {
     local command=''
     if [[ $# -gt 0 ]]; then

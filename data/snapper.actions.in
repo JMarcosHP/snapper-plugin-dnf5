@@ -4,6 +4,9 @@
 # Installed as snapper.actions by snapper-plugin-dnf5.
 # host-only skips --installroot transactions; raise_error=0 keeps failures non-fatal.
 
+# JSON-mode collector runs first and writes packages-in/out for the hook.
 pre_transaction:::enabled=host-only raise_error=0 mode=json:@COLLECTOR@ ${pid}
+# pre PID creates the Snapper pre snapshot from the collector output.
 pre_transaction:::enabled=host-only raise_error=0:@HOOK@ pre ${pid}
+# post PID is skipped if the package was removed during the transaction.
 post_transaction:::enabled=host-only raise_error=0:/usr/bin/sh -c if\ [\ -x\ @HOOK@\ ];\ then\ exec\ @HOOK@\ post\ ${pid};\ fi

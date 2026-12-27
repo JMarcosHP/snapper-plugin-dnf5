@@ -12,18 +12,21 @@ import json
 import os
 import sys
 
+# Shared with the hook; the env override is used by tests.
 CONFIG_FILE = os.environ.get(
     "SNAPPER_PLUGIN_CONFIG_FILE", "/etc/snapper-plugin-dnf5.conf"
 )
 
 
 def read_config():
+    """Read enabled and state_dir from [main]; return None if invalid."""
     try:
         with open(CONFIG_FILE, encoding="utf-8") as handle:
             lines = handle.read().splitlines()
     except OSError:
         return None
 
+    # Only the options needed here are parsed; the hook validates the rest.
     section = ""
     values = {}
     for raw in lines:
@@ -58,6 +61,8 @@ def read_config():
 
 
 def send_request(request):
+    """Send one JSON request on stdout and return the JSON reply from stdin."""
+    # libdnf5 actions uses newline-delimited JSON over stdin/stdout.
     sys.stdout.write(json.dumps(request, separators=(",", ":")) + "\n")
     sys.stdout.flush()
     line = sys.stdin.readline()
@@ -67,6 +72,8 @@ def send_request(request):
 
 
 def log_message(level, message):
+    """Send a log record through the actions channel, ignoring channel errors."""
+    # stdout is the JSON channel, so logging must go through libdnf5.
     try:
         send_request(
             {
@@ -82,6 +89,7 @@ def log_message(level, message):
 
 
 def collect(pid):
+    """Query trans_packages once and write collector files for the hook."""
     config = read_config()
     if config is None:
         return 0
@@ -89,6 +97,7 @@ def collect(pid):
     if not enabled:
         return 0
 
+    # Ask only for the fields used to build descriptions and filters.
     try:
         reply = send_request(
             {
@@ -110,6 +119,7 @@ def collect(pid):
         return 1
 
     packages = reply.get("return", {}).get("trans_packages", [])
+    # Direction IN goes to packages-in; OUT goes to packages-out.
     incoming = []
     outgoing = []
     for package in packages:
@@ -123,6 +133,7 @@ def collect(pid):
         elif direction == "OUT":
             outgoing.append(record)
 
+    # State is keyed by transaction PID and kept private to root.
     root = os.path.join(state_dir, pid)
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.makedirs(root, mode=0o700, exist_ok=True)
@@ -135,6 +146,7 @@ def collect(pid):
 
 
 def main():
+    """Entry point used by the actions file; expects one PID argument."""
     os.umask(0o077)
     if len(sys.argv) != 2 or not sys.argv[1].isdigit():
         log_message("CRITICAL", "usage: snapper-collector PID")
