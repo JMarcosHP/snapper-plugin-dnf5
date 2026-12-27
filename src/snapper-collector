@@ -11,6 +11,7 @@ validation and logging to the Bash hook.
 import configparser
 import json
 import os
+import shutil
 import sys
 
 # Shared with the hook; the env override is used by tests.
@@ -77,10 +78,15 @@ def collect(pid):
     """Query trans_packages once and write collector files for the hook."""
     config = read_config()
     if config is None:
-        return 0
+        log_message("CRITICAL", "invalid or unreadable configuration")
+        return 1
     enabled, state_dir = config
     if not enabled:
         return 0
+
+    # Start each transaction from a clean state directory.
+    root = os.path.join(state_dir, pid)
+    shutil.rmtree(root, ignore_errors=True)
 
     # Ask only for the fields used to build descriptions and filters.
     try:
@@ -119,14 +125,18 @@ def collect(pid):
             outgoing.append(record)
 
     # State is keyed by transaction PID and kept private to root.
-    root = os.path.join(state_dir, pid)
-    os.makedirs(state_dir, mode=0o700, exist_ok=True)
-    os.makedirs(root, mode=0o700, exist_ok=True)
-    os.chmod(root, 0o700)
-    with open(os.path.join(root, "packages-in"), "w", encoding="utf-8") as handle:
-        handle.writelines(incoming)
-    with open(os.path.join(root, "packages-out"), "w", encoding="utf-8") as handle:
-        handle.writelines(outgoing)
+    try:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        os.chmod(root, 0o700)
+        with open(os.path.join(root, "packages-in"), "w", encoding="utf-8") as handle:
+            handle.writelines(incoming)
+        with open(os.path.join(root, "packages-out"), "w", encoding="utf-8") as handle:
+            handle.writelines(outgoing)
+    except OSError as exc:
+        log_message("CRITICAL", "failed to write transaction state: " + str(exc))
+        shutil.rmtree(root, ignore_errors=True)
+        return 1
     return 0
 
 

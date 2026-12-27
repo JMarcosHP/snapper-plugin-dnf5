@@ -4,15 +4,16 @@
 #
 # snapper-hook - libdnf5 actions helper for automatic Snapper snapshots.
 #
-# Usage: snapper-hook pre PID | post PID.
+# Usage: snapper-hook prepare PID | pre PID | post PID.
 # Expects packages-in and packages-out written by the JSON collector before pre.
-# Exit status: 0 on success or expected skip; non-zero logs a failed action.
+# Exit status: 0 on success or expected skip; non-zero fails the DNF5 transaction.
 
 set -euo pipefail
 umask 077
 
 CONFIG_FILE="${SNAPPER_PLUGIN_CONFIG_FILE:-/etc/snapper-plugin-dnf5.conf}"
 RPMDB='/usr/lib/sysimage/rpm/rpmdb.sqlite'
+STATE_VERSION=1
 
 cfg_enabled=''
 cfg_snapper_config=''
@@ -167,15 +168,16 @@ load_config() {
     fi
 }
 
-# A broken config disables the plugin; clean up any pre state for this PID.
+# A broken config fails the action instead of silently skipping snapshots.
 if ! load_config; then
     if [[ "${1:-}" == pre && "${2:-}" =~ ^[0-9]+$ && "${cfg_state_dir:-}" == /* ]]; then
         rm -rf -- "${cfg_state_dir:?}/${2}"
     fi
-    exit 0
+    exit 1
 fi
 
-if [[ "$cfg_enabled" != true ]]; then
+# post still pairs a pre snapshot, and prepare cleans stale state, when disabled.
+if [[ "$cfg_enabled" != true && "${1:-}" != post && "${1:-}" != prepare ]]; then
     exit 0
 fi
 
@@ -188,6 +190,21 @@ fi
 
 validate_pid() {
     [[ "$1" =~ ^[0-9]+$ ]] || die "invalid PID: $1"
+}
+
+# Process start time distinguishes a reused PID from the original transaction.
+proc_start_time() {
+    local pid=$1
+    [[ -r "/proc/$pid/stat" ]] || return 1
+    sed 's/^.*) //' "/proc/$pid/stat" | awk '{print $20}'
+}
+
+write_state() {
+    local dir=$1 name=$2 value=$3
+    if ! printf '%s\n' "$value" > "$dir/$name"; then
+        critical "cannot write $dir/$name"
+        return 1
+    fi
 }
 
 # Keep config names away from path traversal and shell metacharacters.
@@ -213,18 +230,141 @@ available_snapper_configs() {
     fi
 }
 
-# Per-PID 0700 directory holds data shared between the pre and post hooks.
+# Per-PID 0700 directory holds data shared between the prepare, collector and hooks.
 state_dir() {
     local pid=$1 dir
     validate_pid "$pid"
     dir="$STATE_ROOT/$pid"
+    ensure_state_root
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    printf '%s\n' "$dir"
+}
+
+ensure_state_root() {
     if [[ ! -d "$STATE_ROOT" ]]; then
         mkdir -p "$STATE_ROOT"
         chmod 700 "$STATE_ROOT"
     fi
-    mkdir -p "$dir"
-    chmod 700 "$dir"
-    printf '%s\n' "$dir"
+}
+
+# Check whether a pre snapshot exists without a matching post snapshot.
+pre_snapshot_is_orphan() {
+    local config=$1 pre=$2
+    python3 - "$config" "$pre" <<'PY'
+import json
+import subprocess
+import sys
+
+config, pre = sys.argv[1], int(sys.argv[2])
+try:
+    result = subprocess.run(
+        ["snapper", "--jsonout", "-c", config, "list"],
+        capture_output=True,
+        text=True,
+    )
+except OSError:
+    sys.exit(2)
+if result.returncode != 0:
+    sys.exit(2)
+try:
+    snapshots = json.loads(result.stdout).get(config, [])
+except (ValueError, AttributeError):
+    sys.exit(2)
+snapshot = next((s for s in snapshots if s.get("number") == pre), None)
+if snapshot is None or snapshot.get("type") != "pre":
+    sys.exit(1)
+if any(s.get("pre-number") == pre for s in snapshots):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+delete_orphan_pre() {
+    local config=$1 pre=$2
+    if ! command -v snapper >/dev/null 2>&1; then
+        critical 'snapper command not found; cannot delete orphan pre snapshot'
+        return 1
+    fi
+    if ! snapper -c "$config" delete "$pre" >/dev/null 2>&1; then
+        critical "snapper failed to delete orphan pre snapshot $pre (config: $config)"
+        return 1
+    fi
+}
+
+# Remove stale state and its unpaired pre snapshot when snapper is reachable.
+cleanup_state_dir() {
+    local dir=$1
+    local pid=${dir##*/}
+    local pre='' config='' status=0 version=''
+    if [[ -f "$dir/version" ]]; then
+        version=$(<"$dir/version")
+        if [[ "$version" != "$STATE_VERSION" ]]; then
+            critical "cannot clean state with unsupported version '$version' in $dir"
+            return 1
+        fi
+    fi
+    if [[ -f "$dir/pre" && ! -f "$dir/post" ]]; then
+        pre=$(<"$dir/pre")
+        if [[ -f "$dir/config" ]]; then
+            config=$(<"$dir/config")
+        fi
+        [[ -n "$config" ]] || config=$CONFIG
+        if [[ "$pre" =~ ^[0-9]+$ ]] &&
+           [[ -n "$config" ]] && valid_config_name "$config" &&
+           snapper_config_available "$config"; then
+            pre_snapshot_is_orphan "$config" "$pre" || status=$?
+            case $status in
+                0)
+                    if ! delete_orphan_pre "$config" "$pre"; then
+                        return 1
+                    fi
+                    warn "deleted orphan pre snapshot $pre from PID $pid (config: $config)"
+                    ;;
+                1)
+                    ;;
+                *)
+                    critical "cannot inspect orphan pre snapshot $pre from PID $pid (config: $config)"
+                    return 1
+                    ;;
+            esac
+        else
+            warn "orphan pre snapshot ${pre:-unknown} from PID $pid (config: ${config:-unknown}) left by an interrupted transaction"
+        fi
+    fi
+    rm -rf -- "${dir:?}"
+}
+
+# Clear state for this PID and for dead or reused PIDs before the collector runs.
+prepare_state() {
+    [[ $# -eq 1 ]] || die 'usage: prepare PID'
+    local pid=$1 entry entry_pid stored_start current_start failed=0
+    validate_pid "$pid"
+    ensure_state_root
+    if [[ -d "$STATE_ROOT/$pid" ]]; then
+        if ! cleanup_state_dir "$STATE_ROOT/$pid"; then
+            return 1
+        fi
+    fi
+    for entry in "$STATE_ROOT"/*; do
+        [[ -d "$entry" ]] || continue
+        entry_pid=${entry##*/}
+        [[ "$entry_pid" =~ ^[0-9]+$ ]] || continue
+        [[ "$entry_pid" != "$pid" ]] || continue
+        if [[ -f "$entry/pid_start" ]]; then
+            stored_start=$(<"$entry/pid_start")
+            current_start=$(proc_start_time "$entry_pid" || true)
+            if [[ -n "$stored_start" && "$stored_start" == "$current_start" ]]; then
+                continue
+            fi
+        elif kill -0 "$entry_pid" 2>/dev/null; then
+            continue
+        fi
+        if ! cleanup_state_dir "$entry"; then
+            failed=1
+        fi
+    done
+    (( failed == 0 ))
 }
 
 # PackageKit and dnf5daemon run transactions with different process names.
@@ -366,13 +506,63 @@ is_important_transaction() {
     return 1
 }
 
+# Extract the snapshot number printed by snapper create --print-number.
+snapshot_number_from_output() {
+    local output=$1 number
+    number=$(printf '%s\n' "$output" | tr -d '\r' | awk '/^[0-9]+$/ { number=$0 } END { if (number != "") print number }')
+    [[ -n "$number" ]] || return 1
+    printf '%s\n' "$number"
+}
+
+# Find a newly created pre snapshot if snapper did not print its number.
+find_orphan_pre_snapshot() {
+    local config=$1 desc=$2 important=$3
+    python3 - "$config" "$desc" "$important" <<'PY'
+import json
+import subprocess
+import sys
+
+config, desc, important = sys.argv[1:4]
+try:
+    result = subprocess.run(
+        ["snapper", "--jsonout", "-c", config, "list"],
+        capture_output=True,
+        text=True,
+    )
+except OSError:
+    sys.exit(1)
+if result.returncode != 0:
+    sys.exit(1)
+try:
+    snapshots = json.loads(result.stdout).get(config, [])
+except (ValueError, AttributeError):
+    sys.exit(1)
+candidates = [
+    int(s["number"])
+    for s in snapshots
+    if s.get("type") == "pre"
+    and s.get("description") == desc
+    and (s.get("userdata") or {}).get("important") == important
+    and not any(t.get("pre-number") == s.get("number") for t in snapshots)
+]
+if not candidates:
+    sys.exit(1)
+print(max(candidates))
+PY
+}
+
 # Create the pre snapshot and persist its number for the post hook.
 create_pre() {
     [[ $# -eq 1 ]] || die 'usage: pre PID'
-    local pid=$1 dir desc important pre
+    local pid=$1 dir desc important pre output pid_start cleaned_pre
     validate_pid "$pid"
     if ! command -v snapper >/dev/null 2>&1; then
-        critical 'snapper command not found; skipping snapshot'
+        critical 'snapper command not found; aborting snapshot'
+        rm -rf -- "${STATE_ROOT:?}/$pid"
+        return 1
+    fi
+    if [[ ! -f "$STATE_ROOT/$pid/packages-in" || ! -f "$STATE_ROOT/$pid/packages-out" ]]; then
+        critical 'collector did not provide package lists; aborting snapshot'
         rm -rf -- "${STATE_ROOT:?}/$pid"
         return 1
     fi
@@ -396,23 +586,47 @@ create_pre() {
         return 0
     fi
     desc=$(describe_transaction "$pid" "$dir")
-    printf '%s\n' "$desc" > "$dir/desc"
     important=no
     if is_important_transaction "$dir"; then
         important=yes
     fi
-    printf '%s\n' "$important" > "$dir/important"
-    if ! pre=$(run_snapper_create pre "$desc" "$important"); then
-        critical "snapper pre snapshot failed (config: $CONFIG)"
+    if ! write_state "$dir" version "$STATE_VERSION" ||
+       ! write_state "$dir" config "$CONFIG" ||
+       ! write_state "$dir" cleanup "$cfg_cleanup_algorithm" ||
+       ! write_state "$dir" desc "$desc" ||
+       ! write_state "$dir" important "$important"; then
         rm -rf -- "$dir"
         return 1
     fi
-    if [[ ! "$pre" =~ ^[0-9]+$ ]]; then
-        critical "unexpected snapper pre snapshot number: $pre"
+    pid_start=$(proc_start_time "$pid" || true)
+    if [[ -n "$pid_start" ]]; then
+        if ! write_state "$dir" pid_start "$pid_start"; then
+            rm -rf -- "$dir"
+            return 1
+        fi
+    fi
+    if ! output=$(run_snapper_create pre "$desc" "$important"); then
+        critical "snapper pre snapshot failed (config: $CONFIG): $output"
         rm -rf -- "$dir"
         return 1
     fi
-    printf '%s\n' "$pre" > "$dir/pre"
+    if ! pre=$(snapshot_number_from_output "$output"); then
+        critical "snapper pre snapshot returned no snapshot number (config: $CONFIG): $output"
+        if cleaned_pre=$(find_orphan_pre_snapshot "$CONFIG" "$desc" "$important"); then
+            if delete_orphan_pre "$CONFIG" "$cleaned_pre"; then
+                warn "deleted unnumbered pre snapshot $cleaned_pre (config: $CONFIG)"
+            fi
+        fi
+        rm -rf -- "$dir"
+        return 1
+    fi
+    if ! write_state "$dir" pre "$pre"; then
+        if delete_orphan_pre "$CONFIG" "$pre"; then
+            warn "deleted pre snapshot $pre after state write failed (config: $CONFIG)"
+        fi
+        rm -rf -- "$dir"
+        return 1
+    fi
 }
 
 # The RPM database may be locked briefly; retry before giving up.
@@ -447,14 +661,52 @@ PY
 # Create the linked post snapshot; skip it when pre never created state.
 create_post() {
     [[ $# -eq 1 ]] || die 'usage: post PID'
-    local pid=$1 dir desc pre important
+    local pid=$1 dir desc pre important state_version state_config output
     validate_pid "$pid"
     dir="$STATE_ROOT/$pid"
-    if [[ ! -f "$dir/pre" || ! -f "$dir/desc" ]]; then
+    if [[ ! -f "$dir/pre" ]]; then
         rm -rf -- "$dir"
         return 0
     fi
+    if [[ ! -f "$dir/desc" ]]; then
+        critical "transaction state missing description in $dir"
+        return 1
+    fi
+    if [[ -f "$dir/version" ]]; then
+        state_version=$(<"$dir/version")
+        if [[ "$state_version" != "$STATE_VERSION" ]]; then
+            critical "unsupported transaction state version '$state_version' in $dir"
+            return 1
+        fi
+    else
+        warn "transaction state in $dir has no version; assuming revision 1"
+    fi
+    if [[ -f "$dir/config" ]]; then
+        state_config=$(<"$dir/config")
+        if [[ -n "$state_config" ]]; then
+            if ! valid_config_name "$state_config"; then
+                critical "invalid snapper config name in $dir/config: $state_config"
+                return 1
+            fi
+            CONFIG=$state_config
+        fi
+    fi
+    if [[ -f "$dir/cleanup" ]]; then
+        cfg_cleanup_algorithm=$(<"$dir/cleanup")
+        case "$cfg_cleanup_algorithm" in
+            ''|number|timeline|empty-pre-post)
+                ;;
+            *)
+                critical "invalid cleanup algorithm in $dir/cleanup: $cfg_cleanup_algorithm"
+                return 1
+                ;;
+        esac
+    fi
     pre=$(<"$dir/pre")
+    if [[ ! "$pre" =~ ^[0-9]+$ ]]; then
+        critical "invalid pre snapshot number in $dir/pre: $pre"
+        return 1
+    fi
     desc=$(<"$dir/desc")
     important=no
     if [[ -f "$dir/important" ]]; then
@@ -466,15 +718,15 @@ create_post() {
             warn 'RPM WAL checkpoint did not complete'
         fi
     fi
-    if ! run_snapper_create post "$desc" "$important" "$pre" >/dev/null; then
-        critical "snapper post snapshot failed (config: $CONFIG)"
-        rm -rf -- "$dir"
+    if ! output=$(run_snapper_create post "$desc" "$important" "$pre" 2>&1); then
+        critical "snapper post snapshot failed (config: $CONFIG, pre: $pre): $output"
         return 1
     fi
+    write_state "$dir" post "done" || warn "could not mark post snapshot $pre complete"
     rm -rf -- "$dir"
 }
 
-# Dispatch the actions subcommand: pre PID or post PID.
+# Dispatch the actions subcommand: prepare PID, pre PID or post PID.
 main() {
     local command=''
     if [[ $# -gt 0 ]]; then
@@ -482,6 +734,7 @@ main() {
         shift
     fi
     case "$command" in
+        prepare) prepare_state "$@" ;;
         pre) create_pre "$@" ;;
         post) create_post "$@" ;;
         *) die "unknown or missing subcommand: ${command:-<empty>}" ;;
