@@ -10,26 +10,19 @@ Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 BuildArch:      noarch
 
 BuildRequires:  make
-BuildRequires:  bash
 BuildRequires:  python3
 BuildRequires:  sed
 
-Requires:       bash
-Requires:       coreutils
-Requires:       gawk
-Requires:       grep
 # 5.4 adds the /usr/share plugin directory and actions JSON/log support.
 Requires:       libdnf5-plugin-actions >= 5.4.0
-Requires:       procps-ng
 Requires:       python3
-Requires:       sed
 Requires:       snapper
 
 %description
 Automatic Snapper snapshots before and after DNF5 transactions using the
-libdnf5 actions plugin. It summarizes transaction descriptions, marks
-critical package changes with important=yes, and checkpoints the RPM
-SQLite WAL before the after snapshot.
+libdnf5 actions plugin. A single Python action queries transaction packages,
+summarizes descriptions, marks critical package changes with important=yes,
+and stores the pre/post state in libdnf5 actions_vars.
 
 %prep
 %autosetup
@@ -48,8 +41,9 @@ SQLite WAL before the after snapshot.
 %doc README.md
 %config(noreplace) %{_sysconfdir}/snapper-plugin-dnf5.conf
 %dir %{_libexecdir}/snapper-plugin-dnf5
-%{_libexecdir}/snapper-plugin-dnf5/snapper-collector
-%{_libexecdir}/snapper-plugin-dnf5/snapper-hook
+%{_libexecdir}/snapper-plugin-dnf5/snapper-dnf5-action
+%dir %{_datadir}/snapper-plugin-dnf5
+%{_datadir}/snapper-plugin-dnf5/dnf5-action.conf
 %dir %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d
 %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d/snapper.actions
 

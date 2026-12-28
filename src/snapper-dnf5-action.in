@@ -1,0 +1,740 @@
+#!@PYTHON3@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 JMarcosHP
+"""Create Snapper pre/post snapshots for DNF5 transactions.
+
+Invoked by the libdnf5 actions plugin in JSON mode as
+"snapper-dnf5-action pre PID" or "snapper-dnf5-action post PID". The plugin
+passes the DNF5 process PID and exchanges newline-delimited JSON on
+stdin/stdout.
+
+Pre reads the config, queries trans_packages, creates the Snapper pre snapshot
+and stores its state in actions_vars. Post pairs it using those variables.
+Operational failures are logged and exit 0; raise_error=0 keeps process errors
+non-fatal, fail_on_error requests stop only for a controlled pre snapshot
+creation failure, and post never fails. Snapper is invoked synchronously
+without a timeout, so a slow snapshot delays the transaction instead of
+being killed by an arbitrary limit.
+"""
+
+import configparser
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import TextIO, Tuple
+
+# Build-time paths avoid PATH differences in PackageKit and dnf5daemon.
+PROGRAM = "snapper-dnf5-action"
+SNAPPER_BIN = "@SNAPPER_BIN@"
+DEFAULT_CONFIG = "@DATADIR@/snapper-plugin-dnf5/dnf5-action.conf"
+OVERRIDE_CONFIG = "@SYSCONFDIR@/snapper-plugin-dnf5.conf"
+CONFIG_ENV = "SNAPPER_PLUGIN_CONFIG_FILE"
+# actions_vars is shared by every action in the plugin, so namespace ours.
+# Clearing removes pre_number first; storing writes it last, as the commit
+# marker that tells post the rest of the state is complete.
+VAR_PRE_NUMBER = "snapper_dnf5_pre_number"
+VAR_SNAPPER_CONFIG = "snapper_dnf5_snapper_config"
+VAR_CLEANUP_ALGORITHM = "snapper_dnf5_cleanup_algorithm"
+VAR_DESCRIPTION = "snapper_dnf5_description"
+VAR_IMPORTANT = "snapper_dnf5_important"
+MANAGED_VARS = (
+    VAR_PRE_NUMBER,
+    VAR_SNAPPER_CONFIG,
+    VAR_CLEANUP_ALGORITHM,
+    VAR_DESCRIPTION,
+    VAR_IMPORTANT,
+)
+SNAPPER_CONFIG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+CLEANUP_ALGORITHMS = ("", "number", "timeline", "empty-pre-post")
+KNOWN_CONFIG_KEYS = frozenset(
+    (
+        "enabled",
+        "snapper_config",
+        "cleanup_algorithm",
+        "fail_on_error",
+        "important_packages",
+    )
+)
+
+
+class ConfigError(Exception):
+    """Invalid or unreadable plugin configuration."""
+
+
+class ChannelError(Exception):
+    """libdnf5 actions JSON channel failure."""
+
+
+class SnapperError(Exception):
+    """Snapper command failure."""
+
+
+def _parse_config_text(source, text):
+    """Parse config text with interpolation and inline comments disabled."""
+    parser = configparser.ConfigParser(
+        interpolation=None, inline_comment_prefixes=("#", ";")
+    )
+    parser.read_string(text, source=source)
+    return parser
+
+
+@dataclass(frozen=True)
+class Config:
+    enabled: bool
+    snapper_config: str
+    cleanup_algorithm: str
+    fail_on_error: bool
+    important_packages: Tuple[str, ...]
+    warnings: Tuple[str, ...] = ()
+
+    @classmethod
+    def load(cls, path=None, factory_path=None):
+        """Load factory config merged per key with the local override.
+
+        A partial override only replaces the keys it sets, so a minimal
+        local file keeps the factory important_packages list. Unknown
+        sections and keys are reported in Config.warnings, not fatal.
+        """
+        explicit = path is not None or bool(os.environ.get(CONFIG_ENV))
+        if path is None:
+            path = os.environ.get(CONFIG_ENV) or OVERRIDE_CONFIG
+        if factory_path is None:
+            factory_path = DEFAULT_CONFIG
+        paths = []
+        if factory_path != path and os.path.exists(factory_path):
+            paths.append(factory_path)
+        if os.path.exists(path):
+            paths.append(path)
+        elif explicit:
+            raise ConfigError("cannot read %s: no such file" % path)
+        if not paths:
+            raise ConfigError(
+                "cannot read %s or %s: no such file" % (path, factory_path)
+            )
+        values = {}
+        warnings = []
+        seen_main = False
+        for config_path in paths:
+            # Disable interpolation so globs and paths stay literal.
+            # Inline comments are supported, so "enabled = true # note"
+            # parses; values therefore cannot contain # or ; characters.
+            try:
+                with open(config_path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except OSError as exc:
+                raise ConfigError(
+                    "cannot read %s: %s" % (config_path, exc)
+                ) from exc
+            try:
+                parser = _parse_config_text(config_path, text)
+            except configparser.Error as first_error:
+                # Legacy 0.1.x configs close the important_packages array
+                # with an unindented "]", which configparser rejects.
+                fixed = "\n".join(
+                    "    " + line if line.strip() == "]" else line
+                    for line in text.splitlines()
+                )
+                if fixed == text:
+                    raise ConfigError(
+                        "invalid %s: %s" % (config_path, first_error)
+                    ) from first_error
+                try:
+                    parser = _parse_config_text(config_path, fixed)
+                except configparser.Error as exc:
+                    raise ConfigError(
+                        "invalid %s: %s" % (config_path, exc)
+                    ) from exc
+            for key in parser.defaults():
+                warnings.append(
+                    "%s: unknown key %r in [DEFAULT] ignored"
+                    % (config_path, key)
+                )
+            for section in parser.sections():
+                if section == "filters":
+                    # Legacy 0.1.x placement for important_packages.
+                    for key in parser.options(section):
+                        if key in parser.defaults():
+                            continue
+                        if key == "important_packages":
+                            warnings.append(
+                                "%s: [filters] is deprecated; use [main] important_packages"
+                                % config_path
+                            )
+                            values[key] = parser.get(section, key)
+                        else:
+                            warnings.append(
+                                "%s: unknown key %r ignored" % (config_path, key)
+                            )
+                    continue
+                if section != "main":
+                    warnings.append(
+                        "%s: unknown section [%s] ignored"
+                        % (config_path, section)
+                    )
+                    continue
+                seen_main = True
+                for key in parser.options(section):
+                    if key in parser.defaults():
+                        continue
+                    if key not in KNOWN_CONFIG_KEYS:
+                        warnings.append(
+                            "%s: unknown key %r ignored" % (config_path, key)
+                        )
+                        continue
+                    values[key] = parser.get(section, key)
+        if not seen_main:
+            raise ConfigError("%s: missing [main] section" % paths[-1])
+        enabled = _parse_bool(values.get("enabled", "true"), "enabled")
+        snapper_config = values.get("snapper_config", "root").strip()
+        if not SNAPPER_CONFIG_RE.match(snapper_config):
+            raise ConfigError(
+                "%s: invalid snapper_config %r" % (paths[-1], snapper_config)
+            )
+        cleanup_algorithm = values.get("cleanup_algorithm", "number").strip()
+        if cleanup_algorithm not in CLEANUP_ALGORITHMS:
+            raise ConfigError(
+                "%s: invalid cleanup_algorithm %r (leave blank to omit)"
+                % (paths[-1], cleanup_algorithm)
+            )
+        fail_on_error = _parse_bool(
+            values.get("fail_on_error", "false"), "fail_on_error"
+        )
+        raw_patterns = values.get("important_packages", "").strip()
+        if raw_patterns.startswith("["):
+            if not raw_patterns.endswith("]"):
+                raise ConfigError(
+                    "%s: invalid important_packages list" % paths[-1]
+                )
+            raw_patterns = raw_patterns[1:-1]
+        patterns = tuple(
+            pattern
+            for pattern in re.split(r"[\s,]+", raw_patterns)
+            if pattern
+        )
+        return cls(
+            enabled=enabled,
+            snapper_config=snapper_config,
+            cleanup_algorithm=cleanup_algorithm,
+            fail_on_error=fail_on_error,
+            important_packages=patterns,
+            warnings=tuple(warnings),
+        )
+
+
+def _parse_bool(value, key):
+    """Parse common INI boolean spellings and reject anything else."""
+    normalized = value.strip().lower()
+    if normalized in ("true", "yes", "1", "on"):
+        return True
+    if normalized in ("false", "no", "0", "off"):
+        return False
+    raise ConfigError("invalid boolean for %s: %r" % (key, value))
+
+
+@dataclass(frozen=True)
+class TransactionPackage:
+    """One entry returned by the libdnf5 trans_packages query."""
+    action: str
+    name: str
+    direction: str
+
+
+class ActionsChannel:
+    """Newline-delimited JSON channel to the libdnf5 actions plugin."""
+
+    def __init__(self, stdin=None, stdout=None):
+        self._in: TextIO = stdin if stdin is not None else sys.stdin
+        self._out: TextIO = stdout if stdout is not None else sys.stdout
+        # The JSON channel is UTF-8 regardless of the process locale; a
+        # non-ASCII log message or reply must not raise UnicodeDecodeError
+        # outside the ChannelError degradation path.
+        for stream in (self._in, self._out):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    pass
+
+    def _write(self, payload):
+        # JSON mode uses one compact object per line on stdout.
+        try:
+            self._out.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            self._out.flush()
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ChannelError("cannot write to actions plugin: %s" % exc) from exc
+
+    def _request(self, payload):
+        self._write(payload)
+        try:
+            line = self._in.readline()
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ChannelError("cannot read from actions plugin: %s" % exc) from exc
+        if not line:
+            raise ChannelError("actions plugin closed the JSON channel")
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ChannelError("invalid JSON reply: %s" % exc) from exc
+        if not isinstance(reply, dict):
+            raise ChannelError("invalid JSON reply: expected object")
+        if reply.get("status") != "OK":
+            raise ChannelError(str(reply.get("message", "request failed")))
+        # libdnf5 replies look like {"op":"reply","requested_op":<op>,
+        # "domain":<domain>,"status":"OK","return":{...}}; for log the
+        # request carries no domain and the reply domain is "log". A
+        # requested_op/domain mismatch means the channel is out of sync;
+        # do not silently treat it as this request's answer.
+        if "op" in reply and reply["op"] != "reply":
+            raise ChannelError("invalid JSON reply: unexpected op %r" % (reply["op"],))
+        if "requested_op" in reply and reply["requested_op"] != payload.get("op"):
+            raise ChannelError(
+                "invalid JSON reply: unexpected requested_op %r"
+                % (reply["requested_op"],)
+            )
+        if (
+            "domain" in payload
+            and "domain" in reply
+            and reply["domain"] != payload["domain"]
+        ):
+            raise ChannelError(
+                "invalid JSON reply: unexpected domain %r" % (reply["domain"],)
+            )
+        result = reply.get("return", {})
+        if not isinstance(result, dict):
+            raise ChannelError("invalid JSON reply: return is not an object")
+        return result
+
+    def log(self, level, message):
+        """Send a log line, falling back to stderr if the channel is gone."""
+        try:
+            self._request(
+                {"op": "log", "args": {"level": level, "message": "%s: %s" % (PROGRAM, message)}}
+            )
+        except Exception:
+            try:
+                print("%s: %s" % (PROGRAM, message), file=sys.stderr)
+            except (OSError, UnicodeError, ValueError):
+                pass
+
+    def transaction_packages(self):
+        """Return package actions and names for the current transaction."""
+        result = self._request(
+            {
+                "op": "get",
+                "domain": "trans_packages",
+                "args": {"output": ["action", "name", "direction"]},
+            }
+        )
+        items = result.get("trans_packages")
+        if not isinstance(items, list):
+            raise ChannelError("invalid trans_packages reply")
+        packages = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ChannelError("invalid trans_packages reply: entry is not an object")
+            name = item.get("name")
+            action = item.get("action", "")
+            direction = item.get("direction", "")
+            if not isinstance(name, str) or not name:
+                raise ChannelError("invalid trans_packages reply: bad package name")
+            if not isinstance(action, str) or not isinstance(direction, str):
+                raise ChannelError("invalid trans_packages reply: bad action/direction")
+            packages.append(
+                TransactionPackage(action=action, name=name, direction=direction)
+            )
+        return packages
+
+    def get_action_var(self, name):
+        """Read a variable from the shared actions_vars map."""
+        result = self._request(
+            {"op": "get", "domain": "actions_vars", "args": {"name": name}}
+        )
+        items = result.get("actions_vars", [])
+        if not isinstance(items, list):
+            raise ChannelError("invalid actions_vars reply: not a list")
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise ChannelError("invalid actions_vars reply: bad entry")
+            if item["name"] == name:
+                value = item.get("value")
+                if value is not None and not isinstance(value, str):
+                    raise ChannelError("invalid actions_vars reply: bad value")
+                return value
+        return None
+
+    def set_action_var(self, name, value):
+        """Set or erase an actions_vars entry; omitting value erases it."""
+        args = {"name": name}
+        if value is not None:
+            args["value"] = str(value)
+        self._request({"op": "set", "domain": "actions_vars", "args": args})
+
+    def clear_action_vars(self):
+        # Daemons reuse the plugin instance; drop previous transaction values.
+        for name in MANAGED_VARS:
+            self.set_action_var(name, None)
+
+    def stop(self, message):
+        """Ask the actions plugin to stop the transaction; no reply follows."""
+        self._write({"op": "stop", "args": {"message": "%s: %s" % (PROGRAM, message)}})
+
+
+def parse_snapshot_number(output):
+    """Return the last numeric line from snapper create --print-number output."""
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+class SnapperClient:
+    """Small wrapper around the snapper CLI."""
+
+    def __init__(self, binary=None):
+        self.binary = binary if binary is not None else SNAPPER_BIN
+
+    def _run(self, args):
+        # Synchronous on purpose, with no timeout: a legitimate snapshot
+        # on slow I/O must not be killed by an arbitrary limit. stdin is
+        # detached so Snapper can never consume the JSON channel, and the
+        # output encoding is pinned so localized messages decode under
+        # any locale. Capture both streams for the log message.
+        try:
+            result = subprocess.run(
+                [self.binary] + args,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            raise SnapperError("cannot run %s: %s" % (self.binary, exc)) from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise SnapperError(
+                "snapper failed with exit %d: %s" % (result.returncode, detail)
+            )
+        return result.stdout
+
+    def create_pre(self, snapper_config, cleanup_algorithm, description, important):
+        args = ["-c", snapper_config, "create", "-t", "pre"]
+        if cleanup_algorithm:
+            args += ["-c", cleanup_algorithm]
+        args += [
+            "-p",
+            "-u",
+            "important=%s" % ("yes" if important else "no"),
+            "-d",
+            description,
+        ]
+        output = self._run(args)
+        number = parse_snapshot_number(output)
+        if number is None:
+            raise SnapperError(
+                "snapper did not print a snapshot number: %r" % output.strip()
+            )
+        return number
+
+    def create_post(
+        self, snapper_config, cleanup_algorithm, description, important, pre_number
+    ):
+        args = ["-c", snapper_config, "create", "-t", "post"]
+        if cleanup_algorithm:
+            args += ["-c", cleanup_algorithm]
+        args += [
+            "--pre-number",
+            str(pre_number),
+            "-u",
+            "important=%s" % ("yes" if important else "no"),
+            "-d",
+            description,
+        ]
+        self._run(args)
+
+
+def read_cmdline(pid):
+    """Read /proc/PID/cmdline without depending on procps in daemon PATHs."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _format_package_count(count):
+    return "1 package" if count == 1 else "%d packages" % count
+
+
+def _format_summary(prefix, verb, count, first):
+    """Build descriptions such as 'dnf update 2 packages (kernel +1)'."""
+    if first and count == 1:
+        return "%s %s %s" % (prefix, verb, first)
+    if first:
+        return "%s %s %s (%s +%d)" % (
+            prefix,
+            verb,
+            _format_package_count(count),
+            first,
+            count - 1,
+        )
+    return "%s %s %s" % (prefix, verb, _format_package_count(count))
+
+
+def _is_offline_transaction(args):
+    """Return True for the 'dnf5 offline _execute' replay process."""
+    return any(
+        args[index : index + 2] == ["offline", "_execute"]
+        for index in range(len(args) - 1)
+    )
+
+
+def describe_transaction(pid, packages):
+    """Summarize the dominant action for CLI, GUI and offline transactions."""
+    args = read_cmdline(pid)
+    executable = os.path.basename(args[0]) if args else ""
+
+    # libdnf5 direction is authoritative for in/out counts.
+    inbound = [package for package in packages if package.direction == "IN"]
+    outbound = [package for package in packages if package.direction == "OUT"]
+    counts = {"I": 0, "U": 0, "D": 0, "R": 0}
+    for package in inbound:
+        if package.action in counts:
+            counts[package.action] += 1
+    first_in = inbound[0].name if inbound else ""
+    first_out = outbound[0].name if outbound else ""
+
+    if "packagekit" in executable or "dnf5daemon" in executable:
+        installs = counts["I"] + counts["D"] + counts["R"]
+        if counts["U"] and counts["U"] >= installs:
+            return _format_summary("GUI", "update", len(inbound), first_in)
+        if installs:
+            return _format_summary("GUI", "install", len(inbound), first_in)
+        if outbound:
+            return _format_summary("GUI", "remove", len(outbound), first_out)
+        return "GUI transaction"
+
+    prefix = "dnf offline" if _is_offline_transaction(args) else "dnf"
+    if inbound:
+        if (
+            counts["I"]
+            and counts["I"] >= counts["U"]
+            and counts["I"] >= counts["D"]
+            and counts["I"] >= counts["R"]
+        ):
+            verb = "install"
+        elif counts["U"] and counts["U"] >= counts["D"] and counts["U"] >= counts["R"]:
+            verb = "update"
+        elif counts["D"] and counts["D"] >= counts["R"]:
+            verb = "downgrade"
+        elif counts["R"]:
+            verb = "reinstall"
+        else:
+            verb = "transaction"
+        return _format_summary(prefix, verb, len(inbound), first_in)
+    if outbound:
+        return _format_summary(prefix, "remove", len(outbound), first_out)
+    return "%s transaction" % prefix
+
+
+def is_important_transaction(packages, patterns):
+    """Return True when any package name matches a configured glob.
+
+    Both incoming (IN) and outgoing (OUT) packages count, like the zypp
+    plugin marking from solvables before and after: removing or obsoleting
+    a critical package is as important as installing one.
+    """
+    return any(
+        fnmatch.fnmatchcase(package.name, pattern)
+        for package in packages
+        for pattern in patterns
+    )
+
+
+def request_stop(channel, message):
+    """Request a transaction stop, logging if the channel is already gone."""
+    try:
+        channel.stop(message)
+    except ChannelError as exc:
+        channel.log("ERROR", "cannot request transaction stop: %s" % exc)
+
+
+def handle_pre(channel, client, pid, config_path=None):
+    """Create the pre snapshot and store state for post.
+
+    Config or channel errors skip the snapshot. Snapper failures only stop the
+    transaction when fail_on_error is enabled.
+    """
+    try:
+        channel.clear_action_vars()
+    except ChannelError as exc:
+        channel.log("ERROR", "cannot reset transaction state: %s" % exc)
+        return
+    try:
+        config = Config.load(config_path)
+    except ConfigError as exc:
+        channel.log("WARNING", "configuration error, skipping snapshot: %s" % exc)
+        return
+    for warning in config.warnings:
+        channel.log("WARNING", warning)
+    if not config.enabled:
+        return
+
+    # Missing package data degrades the snapshot instead of blocking DNF5.
+    degraded = False
+    try:
+        packages = channel.transaction_packages()
+    except ChannelError as exc:
+        channel.log(
+            "WARNING",
+            "cannot read transaction packages, using generic description and "
+            "important=no: %s" % exc,
+        )
+        packages = []
+        degraded = True
+
+    # Removing the package removes the post hook, so skip creating a pre.
+    if any(
+        package.action == "E"
+        and package.name in ("snapper-dnf5-action", "snapper-plugin-dnf5")
+        for package in packages
+    ):
+        channel.log("NOTICE", "skipping snapshot while removing the Snapper DNF5 action")
+        return
+
+    # Empty transactions and reason-only changes do not modify files, so a
+    # snapshot pair would only be noise. The degraded case still snapshots,
+    # because the real transaction contents are unknown.
+    if not degraded and not any(
+        package.direction == "IN" or package.action in ("E", "O")
+        for package in packages
+    ):
+        channel.log(
+            "NOTICE", "skipping snapshot, transaction has no filesystem changes"
+        )
+        return
+
+    description = "dnf5 transaction" if degraded else describe_transaction(pid, packages)
+    important = False if degraded else is_important_transaction(
+        packages, config.important_packages
+    )
+    try:
+        pre_number = client.create_pre(
+            config.snapper_config,
+            config.cleanup_algorithm,
+            description,
+            important,
+        )
+    except Exception as exc:
+        message = "pre snapshot failed: %s" % exc
+        channel.log("ERROR", message)
+        if config.fail_on_error:
+            request_stop(channel, message)
+        return
+
+    # Post reads these values instead of reloading the config file.
+    # pre_number goes last: it is the commit marker, so a failure while
+    # storing the metadata cannot leave post pairing with defaults.
+    try:
+        channel.set_action_var(VAR_SNAPPER_CONFIG, config.snapper_config)
+        channel.set_action_var(VAR_CLEANUP_ALGORITHM, config.cleanup_algorithm)
+        channel.set_action_var(VAR_DESCRIPTION, description)
+        channel.set_action_var(VAR_IMPORTANT, "yes" if important else "no")
+        channel.set_action_var(VAR_PRE_NUMBER, pre_number)
+    except ChannelError as exc:
+        channel.log("ERROR", "cannot store pre snapshot state: %s" % exc)
+
+
+def handle_post(channel, client, pid):
+    """Pair the pre snapshot using actions_vars; never fail the transaction.
+
+    The variables are validated with the same rules as the config file:
+    actions_vars is a shared namespace, so post must not pass unchecked
+    values to the snapper CLI. Invalid state is warned about, cleared,
+    and the pre snapshot is left untouched.
+    """
+    try:
+        pre_raw = channel.get_action_var(VAR_PRE_NUMBER)
+    except ChannelError as exc:
+        channel.log("WARNING", "cannot read pre snapshot state: %s" % exc)
+        return
+    if pre_raw is None:
+        return
+    try:
+        if not pre_raw.isdigit() or int(pre_raw) <= 0:
+            raise ValueError("invalid pre snapshot number %r" % pre_raw)
+        snapper_config = channel.get_action_var(VAR_SNAPPER_CONFIG) or "root"
+        if not SNAPPER_CONFIG_RE.match(snapper_config):
+            raise ValueError("invalid snapper_config %r" % snapper_config)
+        cleanup_algorithm = channel.get_action_var(VAR_CLEANUP_ALGORITHM) or ""
+        if cleanup_algorithm not in CLEANUP_ALGORITHMS:
+            raise ValueError(
+                "invalid cleanup_algorithm %r" % cleanup_algorithm
+            )
+        description = channel.get_action_var(VAR_DESCRIPTION) or "dnf5 transaction"
+        important_raw = channel.get_action_var(VAR_IMPORTANT)
+        if important_raw not in (None, "yes", "no"):
+            raise ValueError("invalid important flag %r" % important_raw)
+        important = important_raw == "yes"
+    except ChannelError as exc:
+        channel.log("WARNING", "cannot read pre snapshot state: %s" % exc)
+        return
+    except ValueError as exc:
+        channel.log("WARNING", "ignoring invalid pre snapshot state: %s" % exc)
+        try:
+            channel.clear_action_vars()
+        except ChannelError as clear_exc:
+            channel.log("WARNING", "cannot clear transaction state: %s" % clear_exc)
+        return
+
+    try:
+        client.create_post(
+            snapper_config,
+            cleanup_algorithm,
+            description,
+            important,
+            int(pre_raw),
+        )
+    except Exception as exc:
+        channel.log("WARNING", "post snapshot failed: %s" % exc)
+    finally:
+        # Clear variables even after errors so the next pre starts clean.
+        try:
+            channel.clear_action_vars()
+        except ChannelError as exc:
+            channel.log("WARNING", "cannot clear transaction state: %s" % exc)
+
+
+def main(argv=None, stdin=None, stdout=None, snapper_bin=None):
+    """Run one actions callback; always return 0 to keep DNF5 running."""
+    args = sys.argv[1:] if argv is None else list(argv)
+    channel = ActionsChannel(stdin, stdout)
+    if (
+        len(args) != 2
+        or args[0] not in ("pre", "post")
+        or not args[1].isdigit()
+    ):
+        channel.log("ERROR", "usage: %s pre|post PID" % PROGRAM)
+        return 0
+    action, pid = args[0], int(args[1])
+    client = SnapperClient(snapper_bin)
+    try:
+        if action == "pre":
+            handle_pre(channel, client, pid)
+        else:
+            handle_post(channel, client, pid)
+    except Exception as exc:
+        channel.log("ERROR", "unexpected failure: %s" % exc)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
