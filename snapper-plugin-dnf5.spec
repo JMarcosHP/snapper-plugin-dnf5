@@ -1,5 +1,5 @@
 Name:           snapper-plugin-dnf5
-Version:        0.1.4
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Snapper snapshots for DNF5 transactions
 
@@ -48,6 +48,11 @@ and stores the pre/post state in libdnf5 actions_vars.
 %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d/snapper.actions
 
 %changelog
+* Mon Dec 28 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.2.0-1
+- Backport the single Python DNF5 action with actions_vars state,
+  per-key config merge, fail_on_error and empty/reason-only skips
+- Drop the Bash hook, collector, state_dir and RPM WAL checkpoint
+
 * Fri Dec 25 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.1.4-1
 - Update GPLv2 license text to the current official wording
 
