@@ -1,20 +1,14 @@
 #!@PYTHON3@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 JMarcosHP
-"""Create Snapper pre/post snapshots for DNF5 transactions.
+"""Libdnf5 actions handler for automatic Snapper snapshots.
 
-Invoked by the libdnf5 actions plugin in JSON mode as
-"snapper-dnf5-action pre PID" or "snapper-dnf5-action post PID". The plugin
-passes the DNF5 process PID and exchanges newline-delimited JSON on
-stdin/stdout.
-
-Pre reads the config, queries trans_packages, creates the Snapper pre snapshot
-and stores its state in actions_vars. Post pairs it using those variables.
-Operational failures are logged and exit 0; raise_error=0 keeps process errors
-non-fatal, fail_on_error requests stop only for a controlled pre snapshot
-creation failure, and post never fails. Snapper is invoked synchronously
-without a timeout, so a slow snapshot delays the transaction instead of
-being killed by an arbitrary limit.
+Run by the actions plugin as "snapper-dnf5-action pre PID" and
+"snapper-dnf5-action post PID" in JSON mode. Creates the pre snapshot
+before the transaction and the linked post after it, marking any
+snapshot that snapperd returns late as unconfirmed. Failures never
+stop DNF5, except a controlled pre failure with fail_on_error=true.
+See snapper-dnf5-action(8) for the full failure and timeout detail.
 """
 
 import configparser
@@ -33,9 +27,7 @@ SNAPPER_BIN = "@SNAPPER_BIN@"
 DEFAULT_CONFIG = "@DATADIR@/snapper-plugin-dnf5/dnf5-action.conf"
 OVERRIDE_CONFIG = "@SYSCONFDIR@/snapper-plugin-dnf5.conf"
 CONFIG_ENV = "SNAPPER_PLUGIN_CONFIG_FILE"
-# actions_vars is shared by every action in the plugin, so namespace ours.
-# Clearing removes pre_number first; storing writes it last, as the commit
-# marker that tells post the rest of the state is complete.
+# shared namespace; pre_number last is the commit marker
 VAR_PRE_NUMBER = "snapper_dnf5_pre_number"
 VAR_SNAPPER_CONFIG = "snapper_dnf5_snapper_config"
 VAR_CLEANUP_ALGORITHM = "snapper_dnf5_cleanup_algorithm"
@@ -48,6 +40,11 @@ MANAGED_VARS = (
     VAR_DESCRIPTION,
     VAR_IMPORTANT,
 )
+# born unconfirmed; only a timely reply confirms them
+PENDING_PRE_USERDATA = "important=no,unconfirmed=yes,unpaired=yes"
+PENDING_POST_USERDATA = "important=no,unconfirmed=yes"
+# two calls per phase, so ~300s worst wait per side of the transaction
+SNAPPER_TIMEOUT = 150
 SNAPPER_CONFIG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 CLEANUP_ALGORITHMS = ("", "number", "timeline", "empty-pre-post")
 KNOWN_CONFIG_KEYS = frozenset(
@@ -93,12 +90,7 @@ class Config:
 
     @classmethod
     def load(cls, path=None, factory_path=None):
-        """Load factory config merged per key with the local override.
-
-        A partial override only replaces the keys it sets, so a minimal
-        local file keeps the factory important_packages list. Unknown
-        sections and keys are reported in Config.warnings, not fatal.
-        """
+        """Load factory config merged per key with the local override."""
         explicit = path is not None or bool(os.environ.get(CONFIG_ENV))
         if path is None:
             path = os.environ.get(CONFIG_ENV) or OVERRIDE_CONFIG
@@ -119,9 +111,7 @@ class Config:
         warnings = []
         seen_main = False
         for config_path in paths:
-            # Disable interpolation so globs and paths stay literal.
-            # Inline comments are supported, so "enabled = true # note"
-            # parses; values therefore cannot contain # or ; characters.
+            # no interpolation; values cannot contain # or ; characters
             try:
                 with open(config_path, encoding="utf-8") as handle:
                     text = handle.read()
@@ -132,8 +122,8 @@ class Config:
             try:
                 parser = _parse_config_text(config_path, text)
             except configparser.Error as first_error:
-                # Legacy 0.1.x configs close the important_packages array
-                # with an unindented "]", which configparser rejects.
+                # Legacy 0.1.x configs close the array with an unindented
+                # "]", which configparser rejects.
                 fixed = "\n".join(
                     "    " + line if line.strip() == "]" else line
                     for line in text.splitlines()
@@ -249,9 +239,7 @@ class ActionsChannel:
     def __init__(self, stdin=None, stdout=None):
         self._in: TextIO = stdin if stdin is not None else sys.stdin
         self._out: TextIO = stdout if stdout is not None else sys.stdout
-        # The JSON channel is UTF-8 regardless of the process locale; a
-        # non-ASCII log message or reply must not raise UnicodeDecodeError
-        # outside the ChannelError degradation path.
+        # channel is UTF-8 regardless of locale
         for stream in (self._in, self._out):
             reconfigure = getattr(stream, "reconfigure", None)
             if reconfigure is not None:
@@ -284,11 +272,7 @@ class ActionsChannel:
             raise ChannelError("invalid JSON reply: expected object")
         if reply.get("status") != "OK":
             raise ChannelError(str(reply.get("message", "request failed")))
-        # libdnf5 replies look like {"op":"reply","requested_op":<op>,
-        # "domain":<domain>,"status":"OK","return":{...}}; for log the
-        # request carries no domain and the reply domain is "log". A
-        # requested_op/domain mismatch means the channel is out of sync;
-        # do not silently treat it as this request's answer.
+        # a requested_op/domain mismatch means the channel is out of sync
         if "op" in reply and reply["op"] != "reply":
             raise ChannelError("invalid JSON reply: unexpected op %r" % (reply["op"],))
         if "requested_op" in reply and reply["requested_op"] != payload.get("op"):
@@ -400,11 +384,7 @@ class SnapperClient:
         self.binary = binary if binary is not None else SNAPPER_BIN
 
     def _run(self, args):
-        # Synchronous on purpose, with no timeout: a legitimate snapshot
-        # on slow I/O must not be killed by an arbitrary limit. stdin is
-        # detached so Snapper can never consume the JSON channel, and the
-        # output encoding is pinned so localized messages decode under
-        # any locale. Capture both streams for the log message.
+        # stdin detached so snapper cannot eat the JSON channel
         try:
             result = subprocess.run(
                 [self.binary] + args,
@@ -414,7 +394,13 @@ class SnapperClient:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                timeout=SNAPPER_TIMEOUT,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise SnapperError(
+                "snapper timed out after %ds: %s"
+                % (SNAPPER_TIMEOUT, " ".join(args))
+            ) from exc
         except OSError as exc:
             raise SnapperError("cannot run %s: %s" % (self.binary, exc)) from exc
         if result.returncode != 0:
@@ -424,14 +410,14 @@ class SnapperClient:
             )
         return result.stdout
 
-    def create_pre(self, snapper_config, cleanup_algorithm, description, important):
+    def create_pre(self, snapper_config, cleanup_algorithm, description):
         args = ["-c", snapper_config, "create", "-t", "pre"]
         if cleanup_algorithm:
             args += ["-c", cleanup_algorithm]
         args += [
             "-p",
             "-u",
-            "important=%s" % ("yes" if important else "no"),
+            PENDING_PRE_USERDATA,
             "-d",
             description,
         ]
@@ -443,21 +429,49 @@ class SnapperClient:
             )
         return number
 
-    def create_post(
-        self, snapper_config, cleanup_algorithm, description, important, pre_number
-    ):
+    def confirm_pre(self, snapper_config, pre_number, important):
+        """Confirm a timely pre; empty value deletes the key, rest stays."""
+        userdata = "unconfirmed=,important=%s" % ("yes" if important else "no")
+        self._run(["-c", snapper_config, "modify", "-u", userdata, str(pre_number)])
+
+    def create_post(self, snapper_config, cleanup_algorithm, description, pre_number):
         args = ["-c", snapper_config, "create", "-t", "post"]
         if cleanup_algorithm:
             args += ["-c", cleanup_algorithm]
         args += [
+            "-p",
             "--pre-number",
             str(pre_number),
             "-u",
-            "important=%s" % ("yes" if important else "no"),
+            PENDING_POST_USERDATA,
             "-d",
             description,
         ]
-        self._run(args)
+        output = self._run(args)
+        number = parse_snapshot_number(output)
+        if number is None:
+            raise SnapperError(
+                "snapper did not print a snapshot number: %r" % output.strip()
+            )
+        return number
+
+    def confirm_pair(self, snapper_config, post_number, pre_number, important):
+        """Confirm both and close the pair; post first, so an interruption
+        leaves unpaired=yes on the pre and the pair reads as not closed."""
+        userdata = "unconfirmed=,unpaired=,important=%s" % (
+            "yes" if important else "no"
+        )
+        self._run(
+            [
+                "-c",
+                snapper_config,
+                "modify",
+                "-u",
+                userdata,
+                str(post_number),
+                str(pre_number),
+            ]
+        )
 
 
 def read_cmdline(pid):
@@ -546,12 +560,7 @@ def describe_transaction(pid, packages):
 
 
 def is_important_transaction(packages, patterns):
-    """Return True when any package name matches a configured glob.
-
-    Both incoming (IN) and outgoing (OUT) packages count, like the zypp
-    plugin marking from solvables before and after: removing or obsoleting
-    a critical package is as important as installing one.
-    """
+    """True on a glob match; incoming and outgoing both count."""
     return any(
         fnmatch.fnmatchcase(package.name, pattern)
         for package in packages
@@ -568,11 +577,7 @@ def request_stop(channel, message):
 
 
 def handle_pre(channel, client, pid, config_path=None):
-    """Create the pre snapshot and store state for post.
-
-    Config or channel errors skip the snapshot. Snapper failures only stop the
-    transaction when fail_on_error is enabled.
-    """
+    """Create the pre snapshot and store state; only fail_on_error stops."""
     try:
         channel.clear_action_vars()
     except ChannelError as exc:
@@ -610,9 +615,7 @@ def handle_pre(channel, client, pid, config_path=None):
         channel.log("NOTICE", "skipping snapshot while removing the Snapper DNF5 action")
         return
 
-    # Empty transactions and reason-only changes do not modify files, so a
-    # snapshot pair would only be noise. The degraded case still snapshots,
-    # because the real transaction contents are unknown.
+    # no filesystem change, so no snapshot; degraded still snapshots
     if not degraded and not any(
         package.direction == "IN" or package.action in ("E", "O")
         for package in packages
@@ -631,7 +634,6 @@ def handle_pre(channel, client, pid, config_path=None):
             config.snapper_config,
             config.cleanup_algorithm,
             description,
-            important,
         )
     except Exception as exc:
         message = "pre snapshot failed: %s" % exc
@@ -640,9 +642,17 @@ def handle_pre(channel, client, pid, config_path=None):
             request_stop(channel, message)
         return
 
-    # Post reads these values instead of reloading the config file.
-    # pre_number goes last: it is the commit marker, so a failure while
-    # storing the metadata cannot leave post pairing with defaults.
+    # confirmation is part of creating the pre; same fail_on_error policy
+    try:
+        client.confirm_pre(config.snapper_config, pre_number, important)
+    except Exception as exc:
+        message = "cannot confirm pre snapshot %d: %s" % (pre_number, exc)
+        channel.log("ERROR" if config.fail_on_error else "WARNING", message)
+        if config.fail_on_error:
+            request_stop(channel, message)
+            return
+
+    # post reads these; pre_number last is the commit marker
     try:
         channel.set_action_var(VAR_SNAPPER_CONFIG, config.snapper_config)
         channel.set_action_var(VAR_CLEANUP_ALGORITHM, config.cleanup_algorithm)
@@ -650,17 +660,16 @@ def handle_pre(channel, client, pid, config_path=None):
         channel.set_action_var(VAR_IMPORTANT, "yes" if important else "no")
         channel.set_action_var(VAR_PRE_NUMBER, pre_number)
     except ChannelError as exc:
-        channel.log("ERROR", "cannot store pre snapshot state: %s" % exc)
+        # never stored, so post cannot pair it; mark stays
+        channel.log(
+            "ERROR",
+            "cannot store pre snapshot state, pre snapshot %d left "
+            "unpaired: %s" % (pre_number, exc),
+        )
 
 
 def handle_post(channel, client, pid):
-    """Pair the pre snapshot using actions_vars; never fail the transaction.
-
-    The variables are validated with the same rules as the config file:
-    actions_vars is a shared namespace, so post must not pass unchecked
-    values to the snapper CLI. Invalid state is warned about, cleared,
-    and the pre snapshot is left untouched.
-    """
+    """Pair via validated actions_vars; never fails the transaction."""
     try:
         pre_raw = channel.get_action_var(VAR_PRE_NUMBER)
     except ChannelError as exc:
@@ -685,10 +694,23 @@ def handle_post(channel, client, pid):
             raise ValueError("invalid important flag %r" % important_raw)
         important = important_raw == "yes"
     except ChannelError as exc:
-        channel.log("WARNING", "cannot read pre snapshot state: %s" % exc)
+        channel.log(
+            "WARNING",
+            "cannot read pre snapshot state, pre snapshot %s left "
+            "unpaired: %s" % (pre_raw, exc),
+        )
         return
     except ValueError as exc:
-        channel.log("WARNING", "ignoring invalid pre snapshot state: %s" % exc)
+        if pre_raw.isdigit() and int(pre_raw) > 0:
+            channel.log(
+                "WARNING",
+                "ignoring invalid pre snapshot state, pre snapshot %s "
+                "left unpaired: %s" % (pre_raw, exc),
+            )
+        else:
+            channel.log(
+                "WARNING", "ignoring invalid pre snapshot state: %s" % exc
+            )
         try:
             channel.clear_action_vars()
         except ChannelError as clear_exc:
@@ -696,15 +718,31 @@ def handle_post(channel, client, pid):
         return
 
     try:
-        client.create_post(
+        post_number = client.create_post(
             snapper_config,
             cleanup_algorithm,
             description,
-            important,
             int(pre_raw),
         )
     except Exception as exc:
-        channel.log("WARNING", "post snapshot failed: %s" % exc)
+        # never delete the pre; it stays the rollback point
+        channel.log(
+            "WARNING",
+            "post snapshot failed, pre snapshot %s left unpaired: %s"
+            % (pre_raw, exc),
+        )
+    else:
+        try:
+            client.confirm_pair(
+                snapper_config, post_number, int(pre_raw), important
+            )
+        except Exception as exc:
+            # pair not closed; never fail the transaction over it
+            channel.log(
+                "WARNING",
+                "cannot confirm post snapshot %d and close pair with "
+                "pre snapshot %s: %s" % (post_number, pre_raw, exc),
+            )
     finally:
         # Clear variables even after errors so the next pre starts clean.
         try:

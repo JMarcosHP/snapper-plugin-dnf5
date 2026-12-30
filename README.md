@@ -24,7 +24,9 @@ DNF5 runs the same Python action in JSON mode around each transaction:
 - `pre` queries `trans_packages`, creates the pre snapshot with `snapper` and stores the state in libdnf5 `actions_vars` under namespaced `snapper_dnf5_*` keys. `pre_number` is written last as the commit marker.
 - `post` validates the stored values, creates the linked post snapshot and clears its variables.
 
-There is no Bash hook, collector process, runtime state directory or WAL checkpoint. If the process dies between `pre` and `post`, or `post` fails, the unpaired pre snapshot is left untouched for Snapper cleanup limits.
+Both snapshots are born unconfirmed and unimportant (`important=no,unconfirmed=yes`; the pre also carries `unpaired=yes`). Only when snapper returns in time does a `modify` call confirm the snapshot and apply the important flag, so a snapshot completed late by snapperd after a timeout never gets confirmed, identifies itself in `snapper list`, and does not occupy an important-snapshot slot. A confirmed pre that keeps `unpaired=yes` is a valid rollback point whose pair was never closed.
+
+There is no Bash hook, collector process, runtime state directory or WAL checkpoint. If the process dies between `pre` and `post`, or `post` fails, the unpaired pre snapshot is left untouched for Snapper cleanup limits. Each snapper call has a 150s timeout treated as a normal Snapper failure; each phase makes at most two calls, bounding the wait to about 300s per side.
 
 Both hooks use `enabled=host-only` so `--installroot` transactions are ignored, and `raise_error=0` so action errors are logged without aborting DNF5. Empty transactions and reason-change-only transactions are skipped, as is the transaction removing this package. Package name matching uses both incoming and outgoing packages.
 
@@ -34,7 +36,8 @@ CLI descriptions are summarized to keep snapshot lists readable. For example, in
 
 - Invalid or unreadable configuration logs a warning and skips the snapshot without stopping DNF5. Unknown keys and sections are warned about and ignored.
 - If `trans_packages` cannot be read, the snapshot degrades to the generic `dnf5 transaction` description with `important=no` and a warning.
-- `fail_on_error=false` is the default: pre snapshot failures are logged and DNF5 continues. With `fail_on_error=true`, only a controlled failure to create the pre snapshot requests a transaction stop via the actions `stop` operation. Configuration errors, channel errors and post snapshot failures never stop the transaction.
+- `fail_on_error=false` is the default: pre snapshot failures are logged and DNF5 continues. With `fail_on_error=true`, only a controlled failure to create or confirm the pre snapshot requests a transaction stop via the actions `stop` operation. Configuration errors, channel errors and post snapshot failures never stop the transaction.
+- The timeout only stops waiting for the snapper CLI client: an operation already running in snapperd may still complete afterwards, but such a late snapshot stays `unconfirmed=yes` and must not be used for rollback. Snapshots are never deleted by this action.
 
 ## Install
 
@@ -64,7 +67,21 @@ fail_on_error = false
 important_packages = [
     kernel*,
     dracut*,
-    systemd*,
+    glibc*,
+    systemd,
+    systemd-libs*,
+    systemd-boot*,
+    systemd-udev*,
+    udev,
+    grub2*,
+    grubby*,
+    shim*,
+    mokutil*,
+    efibootmgr*,
+    fwupd*,
+    *-firmware*,
+    microcode_ctl*,
+    ucode-*,
 ]
 ```
 
