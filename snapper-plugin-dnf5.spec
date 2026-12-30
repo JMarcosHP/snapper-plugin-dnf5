@@ -1,5 +1,5 @@
 Name:           snapper-plugin-dnf5
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        Snapper snapshots for DNF5 transactions
 
@@ -48,6 +48,10 @@ and stores the pre/post state in libdnf5 actions_vars.
 %{_datadir}/dnf5/libdnf.plugins.conf.d/actions.d/snapper.actions
 
 %changelog
+* Wed Dec 30 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.2.2-1
+- Backport born-unconfirmed marking, 150s snapper timeout and the
+  restricted boot/firmware important_packages list from upstream
+
 * Mon Dec 28 2026 JMarcosHP <jehuherrerap@hotmail.com> - 0.2.1-1
 - Expand default important_packages with Fedora/RPM Fusion and openSUSE
   patterns for kernel, firmware, NVIDIA, AMD, Mesa/Vulkan and ROCm
